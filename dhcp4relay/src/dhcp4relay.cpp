@@ -1231,9 +1231,9 @@ void update_vlan_mapping(std::string vlan, bool is_add) {
     /* get VRF attached to the vlan from VLAN_INTERFACE table */
     std::string value;
     std::shared_ptr<swss::Table> vlan_intf_tbl = std::make_shared<swss::Table>(config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
-    vlan_intf_tbl->hget(vlan, VRF_NAME_FIELD, value);
+    vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD, value);
     if (value.empty()) {
-        vlan_intf_tbl->hget(vlan, VNET_NAME_FIELD, value);
+        vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD, value);
     }
     vlan_vrf_map[vlan] = value.empty() ? "default" : value;
 }

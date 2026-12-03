@@ -517,9 +517,9 @@ void DHCPMgr::process_relay_notification(std::deque<swss::KeyOpFieldsValuesTuple
                 std::string value;
                 std::shared_ptr<swss::DBConnector> config_db = std::make_shared<swss::DBConnector>("CONFIG_DB", 0);
                 std::shared_ptr<swss::Table> vlan_intf_tbl = std::make_shared<swss::Table>(config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
-                vlan_intf_tbl->hget(vlan, VRF_NAME_FIELD, value);
+                vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD, value);
                 if (value.empty()) {
-                    vlan_intf_tbl->hget(vlan, VNET_NAME_FIELD, value);
+                    vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD, value);
                 }
                 relay_msg->vrf = value.empty() ? "default" : value;
             }
@@ -814,7 +814,7 @@ void DHCPMgr::process_vlan_interface_notification(std::deque<swss::KeyOpFieldsVa
          if (pos == std::string::npos) {
              vlan = key;
              for (auto &fv : kfvFieldsValues(entry)) {
-                 if (fvField(fv) == "vrf") {
+                 if (fvField(fv) == STATE_DB_INTF_VRF_FIELD) {
                      // STATE_DB publishes an empty value for default VRF.
                      vrf = fvValue(fv).empty() ? "default" : fvValue(fv);
                      break;
