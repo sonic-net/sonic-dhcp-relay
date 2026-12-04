@@ -1099,20 +1099,31 @@ TEST(DHCPMgrTest, initialize_config_listener) {
 }
 
 TEST(DHCPMgrTest, process_relay_and_vlan_interface_routing_context) {
-    const VlanRoutingContextCase interface_cases[] = {
-        {{{"vrf", "VrfState"}}, "VrfState"},
-        {{{"vrf", "VnetBlue"}}, "VnetBlue"},
-        {{{"vrf", "default"}}, "default"},
-        {{{"vrf", ""}}, "default"},
-        {{{"vrf_name", "VrfConfig"}}, ""},
-        {{{"vnet_name", "VnetBlue"}}, ""},
-        {{{"state", "ok"}}, ""},
-        {{}, ""},
+    const struct {
+        std::vector<swss::FieldValueTuple> config_fields;
+        std::string operation;
+        std::vector<swss::FieldValueTuple> state_fields;
+        bool expect_event;
+        std::string expected_vrf;
+    } interface_cases[] = {
+        {{{"vrf_name", "VrfRed"}}, "SET", {{"vrf", "VrfRed"}}, true, "VrfRed"},
+        {{{"vnet_name", "VnetBlue"}}, "SET", {{"vrf", "VnetBlue"}}, true, "VnetBlue"},
+        {{}, "SET", {{"vrf", ""}}, true, "default"},
+        {{{"vrf_name", "VrfRed"}}, "SET", {{"vrf", "VrfBlue"}}, false, ""},
+        {{{"vrf_name", "VrfRed"}}, "SET", {{"vrf", ""}}, false, ""},
+        {{{"vnet_name", "VnetBlue"}}, "SET", {{"state", "ok"}}, true, ""},
+        {{{"vnet_name", "VnetBlue"}}, "SET", {}, true, ""},
+        {{{"vnet_name", "VnetBlue"}}, "DEL", {}, true, ""},
+        {{}, "DEL", {}, true, ""},
     };
+    size_t interface_events = 0;
+    for (const auto &test_case : interface_cases) {
+        interface_events += test_case.expect_event;
+    }
     DHCPMgr dhcp_mgr;
     ASSERT_TRUE(InitConfigPipeForTest());
     EXPECT_GLOBAL_CALL(write, write(_, _, _))
-        .Times(std::size(vlan_routing_context_cases) + std::size(interface_cases) + 1)
+        .Times(std::size(vlan_routing_context_cases) + interface_events + 1)
         .WillRepeatedly(Invoke(RealWrite));
     swss::Table vlan_interface_table(config_db.get(), "VLAN_INTERFACE");
     const std::string vlan = "Vlan4090";
@@ -1147,10 +1158,19 @@ TEST(DHCPMgrTest, process_relay_and_vlan_interface_routing_context) {
     EXPECT_EQ(server_config->vrf, "VrfServer");
 
     for (const auto &test_case : interface_cases) {
-        SCOPED_TRACE(test_case.expected_vrf);
+        SCOPED_TRACE(test_case.operation + " " + test_case.expected_vrf);
+        vlan_interface_table.del(vlan);
+        if (!test_case.config_fields.empty()) {
+            vlan_interface_table.set(vlan, test_case.config_fields);
+        }
         entries.clear();
-        entries.emplace_back(vlan, "SET", test_case.fields);
+        entries.emplace_back(vlan, test_case.operation, test_case.state_fields);
         dhcp_mgr.process_vlan_interface_notification(entries);
+        pollfd readiness{config_pipe[0], POLLIN, 0};
+        ASSERT_EQ(poll(&readiness, 1, 0), test_case.expect_event ? 1 : 0);
+        if (!test_case.expect_event) {
+            continue;
+        }
         ASSERT_EQ(read(config_pipe[0], &event, sizeof(event)), static_cast<ssize_t>(sizeof(event)));
         ASSERT_EQ(event.type, DHCPv4_RELAY_VLAN_INTERFACE_UPDATE);
         std::unique_ptr<vlan_interface_config> config(static_cast<vlan_interface_config *>(event.msg));
@@ -2096,7 +2116,7 @@ TEST(DHCPRelayTest, from_client_dual_tor_bootp_uses_vlan_giaddr) {
     verify_from_client_giaddr(true, true, "192.168.10.10");
 }
 
-TEST(DHCPRelayTest, from_client_source_interface_ip) {
+TEST(DHCPRelayTest, from_client_outer_source_ip) {
     struct SourceIpCase {
         bool is_dhcp;
         bool use_source_interface;
@@ -2105,10 +2125,10 @@ TEST(DHCPRelayTest, from_client_source_interface_ip) {
         const char *expected_source;
     };
     const SourceIpCase test_cases[] = {
-        {true, true, true, 0, "10.1.0.32"},
-        {true, true, true, 8, "10.1.0.32"},
-        {false, true, true, 0, "10.1.0.32"},
-        {false, true, true, 8, "10.1.0.32"},
+        {true, true, true, 0, "0.0.0.0"},
+        {true, true, true, 8, "192.168.10.10"},
+        {false, true, true, 0, "0.0.0.0"},
+        {false, true, true, 8, "192.168.10.10"},
         {true, false, true, 0, "0.0.0.0"},
         {true, false, true, 8, "192.168.10.10"},
         {false, true, false, 0, "0.0.0.0"},

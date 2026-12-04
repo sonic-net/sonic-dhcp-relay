@@ -829,13 +829,6 @@ void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
         }
     }
 
-    /* source-interface selection takes precedence */
-    if (!config.source_interface.empty() &&
-        config.src_intf_sel_addr.sin_addr.s_addr != 0) {
-        use_intf_ip_as_src_ip = true;
-        src_ip.s_addr = config.src_intf_sel_addr.sin_addr.s_addr;
-    }
-
     for (auto server : config.servers_sock) {
         const char *server_str = (index < config.servers.size()) ? config.servers[index].c_str() : "<unknown>";
         if (send_udp(sock, (uint8_t *)dhcp_pkt->getDhcpHeader(), server, dhcp_pkt->getHeaderLen(), src_ip, use_intf_ip_as_src_ip, true)) {
@@ -1228,14 +1221,17 @@ void update_vlan_mapping(std::string vlan, bool is_add) {
         update_portchannel_members(interface, true);
     }
 
-    /* get VRF attached to the vlan from VLAN_INTERFACE table */
-    std::string value;
-    std::shared_ptr<swss::Table> vlan_intf_tbl = std::make_shared<swss::Table>(config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
-    vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD, value);
-    if (value.empty()) {
-        vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD, value);
+    vlan_vrf_map[vlan] = get_vlan_vrf_from_config_db(config_db.get(), vlan);
+}
+
+std::string get_vlan_vrf_from_config_db(swss::DBConnector *db, const std::string &vlan) {
+    swss::Table vlan_intf_tbl(db, CFG_VLAN_INTF_TABLE_NAME);
+    std::string vrf;
+    vlan_intf_tbl.hget(vlan, CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD, vrf);
+    if (vrf.empty()) {
+        vlan_intf_tbl.hget(vlan, CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD, vrf);
     }
-    vlan_vrf_map[vlan] = value.empty() ? "default" : value;
+    return vrf.empty() ? "default" : vrf;
 }
 
 std::string get_vlan_from_interface(const std::string &interface) {

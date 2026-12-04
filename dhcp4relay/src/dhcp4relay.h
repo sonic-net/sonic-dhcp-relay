@@ -345,6 +345,18 @@ void shutdown_relay();
 void update_vlan_mapping(std::string vlan, bool is_add);
 
 /**
+ * @code                get_vlan_vrf_from_config_db(db, vlan);
+ *
+ * @brief               get the VRF configured for a VLAN in CONFIG_DB VLAN_INTERFACE
+ *
+ * @param db            CONFIG_DB connector
+ * @param vlan          vlan name string
+ *
+ * @return              vrf_name, else vnet_name, else "default"
+ */
+std::string get_vlan_vrf_from_config_db(swss::DBConnector *db, const std::string &vlan);
+
+/**
  * @code                get_vlan_from_interface(const std::string &interface);
  *
  * @brief               resolve a packet interface directly to its VLAN or through its parent PortChannel

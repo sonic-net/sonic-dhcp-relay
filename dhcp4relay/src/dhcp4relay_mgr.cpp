@@ -514,14 +514,8 @@ void DHCPMgr::process_relay_notification(std::deque<swss::KeyOpFieldsValuesTuple
 
             // Updating vrf value with client VRF if server vrf is not configured.
             if (relay_msg->vrf.length() == 0) {
-                std::string value;
                 std::shared_ptr<swss::DBConnector> config_db = std::make_shared<swss::DBConnector>("CONFIG_DB", 0);
-                std::shared_ptr<swss::Table> vlan_intf_tbl = std::make_shared<swss::Table>(config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
-                vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD, value);
-                if (value.empty()) {
-                    vlan_intf_tbl->hget(vlan, CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD, value);
-                }
-                relay_msg->vrf = value.empty() ? "default" : value;
+                relay_msg->vrf = get_vlan_vrf_from_config_db(config_db.get(), vlan);
             }
 
             // Update the vlan cache entry
@@ -827,6 +821,16 @@ void DHCPMgr::process_vlan_interface_notification(std::deque<swss::KeyOpFieldsVa
         //If the vlan is not configured in DHCPV4 table then skip the entry.
         if (vlans_copy.find(vlan) == vlans_copy.end()) {
             continue;
+        }
+
+        if (!vrf.empty()) {
+            std::shared_ptr<swss::DBConnector> config_db = std::make_shared<swss::DBConnector>("CONFIG_DB", 0);
+            std::string expected_vrf = get_vlan_vrf_from_config_db(config_db.get(), vlan);
+            if (vrf != expected_vrf) {
+                SWSS_LOG_WARN("[DHCPV4_RELAY] %s VRF is %s in STATE_DB but %s in CONFIG_DB, ignoring",
+                              vlan.c_str(), vrf.c_str(), expected_vrf.c_str());
+                continue;
+            }
         }
 
         vlan_interface_config *msg = nullptr;
