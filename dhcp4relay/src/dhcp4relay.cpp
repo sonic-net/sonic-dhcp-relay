@@ -1221,16 +1221,17 @@ void update_vlan_mapping(std::string vlan, bool is_add) {
         update_portchannel_members(interface, true);
     }
 
-    /* get VRF attached to the vlan from VLAN_INTERFACE table */
-    std::string value;
-    std::shared_ptr<swss::Table> vlan_intf_tbl = std::make_shared<swss::Table>(config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
-    vlan_intf_tbl->hget(vlan, VRF_NAME_FIELD, value);
-    if (value.size() <= 0) {
-        /* use default instance as vrf */
-        vlan_vrf_map[vlan] = "default";
-    } else {
-        vlan_vrf_map[vlan] = value;
+    vlan_vrf_map[vlan] = get_vlan_vrf_from_config_db(config_db.get(), vlan);
+}
+
+std::string get_vlan_vrf_from_config_db(swss::DBConnector *db, const std::string &vlan) {
+    swss::Table vlan_intf_tbl(db, CFG_VLAN_INTF_TABLE_NAME);
+    std::string vrf;
+    vlan_intf_tbl.hget(vlan, CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD, vrf);
+    if (vrf.empty()) {
+        vlan_intf_tbl.hget(vlan, CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD, vrf);
     }
+    return vrf.empty() ? "default" : vrf;
 }
 
 std::string get_vlan_from_interface(const std::string &interface) {
@@ -1353,8 +1354,11 @@ void pkt_in_callback(evutil_socket_t fd, short event, void *arg) {
         std::string intf(interface_name);
         auto itr = std::find(interface_list.begin(), interface_list.end(), intf);
         /* To avoid duplicate packets, we are only processing packets from
-           interface in PORT_TABLE and packets from VXLAN interface and docker0 interfaces */
-        if ((itr == interface_list.end()) && !is_vxlan_interface(intf) && (intf.rfind("docker0", 0) != 0)) {
+           interfaces in PORT_TABLE, VXLAN tunnel netdevs (EVPN from VXLAN_TUNNEL_MAP,
+           VNET "Vxlan<vni>"), and docker0. */
+        if ((itr == interface_list.end()) && !is_vxlan_interface(intf) &&
+            (intf.rfind("Vxlan", 0) != 0) &&
+            (intf.rfind("docker0", 0) != 0)) {
             continue;
         }
 
