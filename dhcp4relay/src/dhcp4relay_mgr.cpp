@@ -31,7 +31,7 @@ std::mutex m_config_mutex;
 void DHCPMgr::initialize_config_listener() {
     stop_db_updates();
     stop_thread = false;
-    config_listener_thread_ = std::thread(&DHCPMgr::handle_swss_notification, this);
+    config_listener_thread = std::thread(&DHCPMgr::handle_swss_notification, this);
 }
 
 /**
@@ -415,8 +415,8 @@ std::string DHCPMgr::effective_source_interface(const std::string &configured) {
  */
 bool DHCPMgr::get_source_interface_addr(const std::string &intf, sockaddr_in &addr) {
     addr = {};
-    auto it = intf_ipv4_addrs_.find(intf);
-    if (it == intf_ipv4_addrs_.end() || it->second.empty()) {
+    auto it = intf_ipv4_map.find(intf);
+    if (it == intf_ipv4_map.end() || it->second.empty()) {
         return false;
     }
 
@@ -529,13 +529,13 @@ void DHCPMgr::process_interface_notification(std::deque<swss::KeyOpFieldsValuesT
                     secondary = fvValue(field) == "true";
                 }
             }
-            intf_ipv4_addrs_[intf_name][ip] = secondary;
+            intf_ipv4_map[intf_name][ip] = secondary;
         } else if (operation == "DEL") {
-            auto intf = intf_ipv4_addrs_.find(intf_name);
-            if (intf != intf_ipv4_addrs_.end()) {
+            auto intf = intf_ipv4_map.find(intf_name);
+            if (intf != intf_ipv4_map.end()) {
                 intf->second.erase(ip);
                 if (intf->second.empty()) {
-                    intf_ipv4_addrs_.erase(intf);
+                    intf_ipv4_map.erase(intf);
                 }
             }
         } else {
@@ -1167,7 +1167,7 @@ void DHCPMgr::process_port_notification(std::deque<swss::KeyOpFieldsValuesTuple>
  * the row key ("<tunnel>|<mapname>") and the row's "vlan" field ("Vlan<id>").
  *
  * On DEL, SubscriberStateTable delivers no field values (the row is already
- * gone from CONFIG_DB), so vxlan_tunnel_map_netdev_cache_ holds the netdev
+ * gone from CONFIG_DB), so vxlan_tunnel_map_netdev_cache holds the netdev
  * name from the prior SET to allow eviction.
  */
 void DHCPMgr::process_vxlan_tunnel_map_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries) {
@@ -1208,14 +1208,14 @@ void DHCPMgr::process_vxlan_tunnel_map_notification(std::deque<swss::KeyOpFields
                 continue;
             }
             netdev_name = tunnel_name + "-" + vlan_id;
-            vxlan_tunnel_map_netdev_cache_[key] = netdev_name;
+            vxlan_tunnel_map_netdev_cache[key] = netdev_name;
         } else {
-            auto it = vxlan_tunnel_map_netdev_cache_.find(key);
-            if (it == vxlan_tunnel_map_netdev_cache_.end()) {
+            auto it = vxlan_tunnel_map_netdev_cache.find(key);
+            if (it == vxlan_tunnel_map_netdev_cache.end()) {
                 continue;
             }
             netdev_name = it->second;
-            vxlan_tunnel_map_netdev_cache_.erase(it);
+            vxlan_tunnel_map_netdev_cache.erase(it);
         }
 
         vxlan_tunnel_config *msg = nullptr;
@@ -1250,8 +1250,8 @@ void DHCPMgr::process_vxlan_tunnel_map_notification(std::deque<swss::KeyOpFields
 
 void DHCPMgr::stop_db_updates() {
     stop_thread = true;
-    if (config_listener_thread_.joinable()) {
-        config_listener_thread_.join();
+    if (config_listener_thread.joinable()) {
+        config_listener_thread.join();
     }
 }
 

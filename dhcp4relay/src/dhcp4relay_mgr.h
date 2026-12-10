@@ -18,16 +18,16 @@
 class DHCPMgr {
    private:
     std::atomic<bool> stop_thread;
-    std::thread config_listener_thread_;
+    std::thread config_listener_thread;
 
     /* CONFIG_DB key -> kernel netdev name. Populated on SET, consulted on
      * DEL because SubscriberStateTable hands DEL events with no fields. */
-    std::unordered_map<std::string, std::string> vxlan_tunnel_map_netdev_cache_;
+    std::unordered_map<std::string, std::string> vxlan_tunnel_map_netdev_cache;
 
     /* Interface -> IPv4 address -> whether CONFIG_DB marks it secondary.
      * Built from INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE and
      * VLAN_INTERFACE; the only source of relay source interface addresses. */
-    std::unordered_map<std::string, std::map<std::string, bool>> intf_ipv4_addrs_;
+    std::unordered_map<std::string, std::map<std::string, bool>> intf_ipv4_map;
 
     std::string effective_source_interface(const std::string &configured);
     bool get_source_interface_addr(const std::string &intf, sockaddr_in &addr);
