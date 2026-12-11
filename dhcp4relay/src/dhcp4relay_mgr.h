@@ -28,17 +28,20 @@ class DHCPMgr {
 
     /* Interface -> IPv4 prefix ("10.1.0.32/32") -> whether CONFIG_DB marks it secondary.
      * Built from INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE and
-     * VLAN_INTERFACE; selects relay source interface addresses. */
+     * VLAN_INTERFACE; selects relay VLAN and source interface addresses. */
     std::unordered_map<std::string, std::map<std::string, bool>> intf_ipv4_map;
 
     /* "<interface>|<IPv4 prefix>" keys that STATE_DB INTERFACE_TABLE reports programmed. */
     std::unordered_set<std::string> intf_ipv4_ready_set;
 
     std::string effective_source_interface(const std::string &configured);
-    void get_source_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr);
+    void get_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr,
+                            sockaddr_in *netmask = nullptr);
     void resolve_source_interface(relay_config &config);
+    void resolve_vlan_address(relay_config &config);
     void send_source_interface_update(const std::string &vlan, const std::string &configured);
     void send_source_interface_updates(const std::set<std::string> &intfs);
+    void send_vlan_address_update(const std::string &vlan);
 
    public:
     DHCPMgr() : stop_thread(false) {}

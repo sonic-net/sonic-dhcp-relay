@@ -188,6 +188,9 @@ struct portchannel_member_config {
 struct vlan_interface_config {
     std::string vlan;
     std::string vrf;
+    /* The VLAN's primary IPv4 address from CONFIG_DB; zero when it has none. */
+    sockaddr_in link_address;
+    sockaddr_in link_address_netmask;
 };
 
 struct port_config {
@@ -228,21 +231,9 @@ struct metadata_config {
 int sock_open(const struct sock_fprog *fprog);
 
 /**
- * @code                        addr_is_primary(const std::string &ifname, const struct in_addr *addr);
- *
- * @brief                       Check if the given IPv4 address is primary on the interface
- *
- * @param ifname                interface name (e.g. "Vlan1000")
- * @param addr                  pointer to the IPv4 address to check
- *
- * @return                      true if the address is primary or not found in ConfigDB, false if secondary
- */
-bool addr_is_primary(const std::string &ifname, const struct in_addr *addr);
-
-/**
  * @code                prepare_vlan_sockets(relay_config &config);
  *
- * @brief               prepare vlan L3 socket for sending
+ * @brief               prepare vlan L3 socket bound to the VLAN's link address
  *
  * @return              int
  */
@@ -256,17 +247,6 @@ int prepare_vlan_sockets(relay_config &config);
  * @return              int
  */
 int prepare_vrf_sockets(relay_config &config);
-
-/**
- * @code                        prepare_relay_interface_config(relay_config &interface_config);
- *
- * @brief                       fill the VLAN's link address from its primary IPv4 address
- *
- * @param interface_config      pointer to relay config to be prepared
- *
- * @return                      none
- */
-void prepare_relay_interface_config(relay_config &interface_config);
 
 /**
  * @code                        prepare_relay_server_config(relay_config &interface_config);
