@@ -1578,6 +1578,22 @@ void delete_all_relay_configs(std::unordered_map<std::string, relay_config> *vla
 }
 
 /*
+ * Apply the source interface and address the config thread resolved from
+ * CONFIG_DB and STATE_DB. Logs when the VLAN starts using a new address.
+ */
+static void set_source_address(relay_config &config, const std::string &intf, const sockaddr_in &addr) {
+    bool changed = config.source_interface != intf ||
+                   config.src_intf_sel_addr.sin_addr.s_addr != addr.sin_addr.s_addr;
+    config.source_interface = intf;
+    config.src_intf_sel_addr = addr;
+    if (changed && addr.sin_addr.s_addr != INADDR_ANY) {
+        char addr_str[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &addr.sin_addr, addr_str, sizeof(addr_str));
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: source address %s (%s)", config.vlan.c_str(), addr_str, intf.c_str());
+    }
+}
+
+/*
  * Apply one CONFIG_DB-derived event to the vlans map. Used both from
  * config_event_callback during normal operation and from loop_relay's
  * predrain that consumes the initial DHCPV4_RELAY snapshot before
@@ -1624,9 +1640,9 @@ static void apply_config_event(const event_config &received_event,
                             return;
                         }
                     }
-                    /* The config thread resolves the source interface and its CONFIG_DB address. */
-                    (*vlans)[relay_msg->vlan].source_interface = relay_msg->source_interface;
-                    (*vlans)[relay_msg->vlan].src_intf_sel_addr = relay_msg->src_intf_sel_addr;
+                    /* The config thread resolves the source interface and its address. */
+                    set_source_address((*vlans)[relay_msg->vlan], relay_msg->source_interface,
+                                       relay_msg->src_intf_sel_addr);
 
                     (*vlans)[relay_msg->vlan].link_selection_opt = relay_msg->link_selection_opt;
                     (*vlans)[relay_msg->vlan].server_id_override_opt = relay_msg->server_id_override_opt;
@@ -1664,12 +1680,8 @@ static void apply_config_event(const event_config &received_event,
                     return;
                 }
                 SWSS_LOG_INFO("[DHCPV4_RELAY] Updating source interface for VLAN %s", relay_msg->vlan.c_str());
-                vlans->at(relay_msg->vlan).source_interface = relay_msg->source_interface;
-                if (relay_msg->is_add) {
-                    vlans->at(relay_msg->vlan).src_intf_sel_addr = relay_msg->src_intf_sel_addr;
-                } else {
-                    memset(&vlans->at(relay_msg->vlan).src_intf_sel_addr, 0, sizeof(sockaddr_in));
-                }
+                set_source_address(vlans->at(relay_msg->vlan), relay_msg->source_interface,
+                                   relay_msg->is_add ? relay_msg->src_intf_sel_addr : sockaddr_in{});
                 delete relay_msg;
             }
         } else if (received_event.type == DHCPv4_RELAY_VLAN_MEMBER_UPDATE) {

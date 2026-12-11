@@ -5,9 +5,11 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "dbconnector.h"
 #include "dhcp4relay.h"
@@ -24,15 +26,19 @@ class DHCPMgr {
      * DEL because SubscriberStateTable hands DEL events with no fields. */
     std::unordered_map<std::string, std::string> vxlan_tunnel_map_netdev_cache;
 
-    /* Interface -> IPv4 address -> whether CONFIG_DB marks it secondary.
+    /* Interface -> IPv4 prefix ("10.1.0.32/32") -> whether CONFIG_DB marks it secondary.
      * Built from INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE and
-     * VLAN_INTERFACE; the only source of relay source interface addresses. */
+     * VLAN_INTERFACE; selects relay source interface addresses. */
     std::unordered_map<std::string, std::map<std::string, bool>> intf_ipv4_map;
 
+    /* "<interface>|<IPv4 prefix>" keys that STATE_DB INTERFACE_TABLE reports programmed. */
+    std::unordered_set<std::string> intf_ipv4_ready_set;
+
     std::string effective_source_interface(const std::string &configured);
-    bool get_source_interface_addr(const std::string &intf, sockaddr_in &addr);
+    void get_source_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr);
     void resolve_source_interface(relay_config &config);
     void send_source_interface_update(const std::string &vlan, const std::string &configured);
+    void send_source_interface_updates(const std::set<std::string> &intfs);
 
    public:
     DHCPMgr() : stop_thread(false) {}
@@ -43,6 +49,7 @@ class DHCPMgr {
     void stop_db_updates();
     void process_relay_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
     void process_interface_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
+    void process_interface_state_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
     void process_device_metadata_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
     void process_vlan_member_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
     void process_portchannel_member_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
