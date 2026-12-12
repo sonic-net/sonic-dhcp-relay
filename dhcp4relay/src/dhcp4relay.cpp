@@ -735,12 +735,11 @@ bool encode_relay_option82(pcpp::DhcpLayer *dhcp_pkt, relay_config *config) {
 void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
     auto client_vrf = vlan_vrf_map[config.vlan];
     const bool vss_required = is_vss_required(config, client_vrf);
+    const bool is_bootp =
+        dhcp_pkt->getDhcpHeader()->magicNumber != DHCP_MAGIC_NUMBER;
 
     /* Update giaddr */
     if (!(dhcp_pkt->getDhcpHeader()->gatewayIpAddress)) {
-        const bool is_bootp =
-            dhcp_pkt->getDhcpHeader()->magicNumber != DHCP_MAGIC_NUMBER;
-
         /* Non-BOOTP packets can use the VLAN IP or the Loopback0 IP on
          * dual-ToR; BOOTP always uses the VLAN IP. */
         if (!is_bootp && config.source_interface.length() > 0) {
@@ -768,6 +767,10 @@ void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
                 return;
             }
         }
+    } else if (is_bootp && (config.agent_relay_mode == "append" ||
+                            config.agent_relay_mode == "replace")) {
+        /* Without the DHCP magic cookie there is no option list to edit
+         * (RFC 3046 section 2.1), so forward BOOTP unchanged. */
     } else {
         /* If the relay packet is from another relay, we should act based on
            configuration of agent_relay_mode.
@@ -957,7 +960,9 @@ void to_client(pcpp::DhcpLayer *dhcp_pkt, std::unordered_map<std::string, relay_
         return;
     }
 
-    auto agent_option = dhcp_pkt->getOptionData(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS);
+    /* BOOTP without the DHCP magic cookie has no option list. */
+    auto agent_option = is_bootp ? pcpp::DhcpOption(nullptr)
+                                 : dhcp_pkt->getOptionData(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS);
     auto options_ptr = agent_option.getValue();
     auto agent_option_size = agent_option.getDataSize();
 
@@ -1054,7 +1059,7 @@ void to_client(pcpp::DhcpLayer *dhcp_pkt, std::unordered_map<std::string, relay_
     }
 
     /* Perform padding only when DHCP relay (Option 82) information has been stripped from the packet */
-    if(dhcp_pkt->removeOption(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS)) {
+    if (!is_bootp && dhcp_pkt->removeOption(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS)) {
         SWSS_LOG_NOTICE("Packet is stripped");
         pad = true;
     }
