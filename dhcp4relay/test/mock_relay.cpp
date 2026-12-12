@@ -256,58 +256,6 @@ TEST(prepareConfig, prepare_relay_server_config) {
     EXPECT_EQ(config.servers_sock[1].sin_addr.s_addr, inet_addr("10.0.0.1"));
 }
 
-TEST(prepareConfig, prepare_relay_interface_config) {
-    struct ifaddrs *mock_ifaddrs = CreateMockIfaddrs("192.168.1.1", "255.255.255.0", "Vlan100", "192.168.1.2", "Ethernet4");
-    struct relay_config interface_config{};
-    interface_config.vlan = "Vlan100";
-    interface_config.source_interface = "Ethernet4"; 
-
-    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).WillOnce(DoAll(testing::SetArgPointee<0>(mock_ifaddrs), Return(0)));
-    EXPECT_GLOBAL_CALL(freeifaddrs, freeifaddrs(_)).Times(1);
-
-    prepare_relay_interface_config(interface_config);
-
-    EXPECT_EQ(interface_config.link_address.sin_addr.s_addr, inet_addr("192.168.1.1"));
-    EXPECT_EQ(interface_config.link_address_netmask.sin_addr.s_addr, inet_addr("255.255.255.0"));
-    EXPECT_EQ(interface_config.src_intf_sel_addr.sin_addr.s_addr, inet_addr("192.168.1.2"));
-
-    FreeMockIfaddrs(mock_ifaddrs);
-}
-
-
-TEST(addrIsPrimary, primary_ip_returns_true) {
-    swss::Table vlan_intf_table(config_db.get(), "VLAN_INTERFACE");
-    std::vector<std::pair<std::string, std::string>> empty_values = {{"NULL", "NULL"}};
-    vlan_intf_table.set("Vlan1000|192.168.0.1/21", empty_values);
-
-    struct in_addr addr;
-    inet_pton(AF_INET, "192.168.0.1", &addr);
-    EXPECT_TRUE(addr_is_primary("Vlan1000", &addr));
-
-    testing_db::reset();
-}
-
-TEST(addrIsPrimary, secondary_ip_returns_false) {
-    swss::Table vlan_intf_table(config_db.get(), "VLAN_INTERFACE");
-    std::vector<std::pair<std::string, std::string>> secondary_values = {{"secondary", "true"}};
-    vlan_intf_table.set("Vlan1000|192.169.0.1/22", secondary_values);
-
-    struct in_addr addr;
-    inet_pton(AF_INET, "192.169.0.1", &addr);
-    EXPECT_FALSE(addr_is_primary("Vlan1000", &addr));
-
-    testing_db::reset();
-}
-
-TEST(addrIsPrimary, unknown_ip_returns_true) {
-    // An IP not in CONFIG_DB should be treated as primary
-    struct in_addr addr;
-    inet_pton(AF_INET, "10.10.10.10", &addr);
-    EXPECT_TRUE(addr_is_primary("Vlan1000", &addr));
-
-    testing_db::reset();
-}
-
 TEST(MuxState, explicit_standby_only) {
     set_dual_tor_enabled(true);
     update_mux_port_state({"Ethernet4", "standby", true});
@@ -644,14 +592,18 @@ TEST(relayConfig, handle_vlan_events) {
     vlan_member_table.set(key, values);
     vlan_interface_table.set(vlan_key, vlan_values);
   
-    struct ifaddrs *mock_ifaddrs = CreateMockIfaddrs("1.1.1.1", "255.255.255.0", "Vlan200", "2.2.2.2", "Ethernet8");
-
-    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).WillOnce(DoAll(testing::SetArgPointee<0>(mock_ifaddrs), Return(0)));
-    EXPECT_GLOBAL_CALL(freeifaddrs, freeifaddrs(_)).Times(1);
+    // Both addresses come from the config message; the kernel is not consulted.
+    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).Times(0);
     relay_config *config = new relay_config();
     config->vlan = "Vlan200";
     config->is_add = true;
+    config->link_address.sin_family = AF_INET;
+    config->link_address.sin_addr.s_addr = inet_addr("1.1.1.1");
+    config->link_address_netmask.sin_family = AF_INET;
+    config->link_address_netmask.sin_addr.s_addr = inet_addr("255.255.255.0");
     config->source_interface = "Ethernet8";
+    config->src_intf_sel_addr.sin_family = AF_INET;
+    config->src_intf_sel_addr.sin_addr.s_addr = inet_addr("2.2.2.2");
     config->servers = {"192.168.1.1","10.0.0.1"};
     config->vrf = "default";
     config->max_hop_count = 2;
@@ -680,6 +632,7 @@ TEST(relayConfig, handle_vlan_events) {
 
     EXPECT_EQ(vlans["Vlan200"].link_address.sin_addr.s_addr, inet_addr("1.1.1.1"));
     EXPECT_EQ(vlans["Vlan200"].link_address_netmask.sin_addr.s_addr, inet_addr("255.255.255.0"));
+    EXPECT_EQ(vlans["Vlan200"].source_interface, "Ethernet8");
     EXPECT_EQ(vlans["Vlan200"].src_intf_sel_addr.sin_addr.s_addr, inet_addr("2.2.2.2"));
     
     EXPECT_GE(vlans["Vlan200"].vrf_sock, 0);
@@ -703,7 +656,6 @@ TEST(relayConfig, handle_vlan_events) {
     ASSERT_TRUE(vlans.find("Vlan200") == vlans.end());
     close(pipe_fds[0]);
     close(pipe_fds[1]);
-    FreeMockIfaddrs(mock_ifaddrs);
 }
 
 TEST(relayConfig, max_hop_count_config_event_propagates_updates) {
@@ -757,6 +709,7 @@ TEST(relayConfig, handle_interface_events) {
     relay_config *config = new relay_config();
     config->vlan = "Vlan100";
     config->is_add = true;
+    config->source_interface = "Loopback0";
     config->src_intf_sel_addr.sin_family = AF_INET;
     config->src_intf_sel_addr.sin_addr.s_addr = inet_addr("192.168.1.1");
     
@@ -769,6 +722,7 @@ TEST(relayConfig, handle_interface_events) {
     config_event_callback(pipe_fds[0], 0, &vlans);
 
     ASSERT_TRUE(vlans.find("Vlan100") != vlans.end());
+    EXPECT_EQ(vlans["Vlan100"].source_interface, "Loopback0");
     EXPECT_EQ(vlans["Vlan100"].src_intf_sel_addr.sin_family, AF_INET);
     EXPECT_EQ(vlans["Vlan100"].src_intf_sel_addr.sin_addr.s_addr, inet_addr("192.168.1.1"));
 
@@ -820,15 +774,12 @@ TEST(relayConfig, handle_interface_events_unknown_vlan) {
 }
 
 TEST(relayConfig, handle_vlan_member_events) {
-    struct ifaddrs *mock_ifaddrs = CreateMockIfaddrs("192.168.1.1", "255.255.255.0", "Vlan100", "192.168.1.2", "Ethernet4");
     swss::Table portchannel_member_table(config_db.get(), "PORTCHANNEL_MEMBER");
     std::vector<std::pair<std::string, std::string>> values = {
             {"NULL", "NULL"},
     };
     int pipe_fds[2];
-    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_))
-        .WillRepeatedly(DoAll(testing::SetArgPointee<0>(mock_ifaddrs), Return(0)));
-    EXPECT_GLOBAL_CALL(freeifaddrs, freeifaddrs(_)).Times(AtLeast(2));
+    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).Times(0);
     EXPECT_GLOBAL_CALL(write, write(_, _, _))
                      .Times(AtLeast(1))
                      .WillRepeatedly(Invoke(RealWrite));
@@ -907,7 +858,6 @@ TEST(relayConfig, handle_vlan_member_events) {
     portchannel_map.clear();
     close(pipe_fds[0]);
     close(pipe_fds[1]);
-    FreeMockIfaddrs(mock_ifaddrs);
 }
 
 TEST(relayConfig, handle_portchannel_member_events) {
@@ -957,10 +907,8 @@ TEST(relayConfig, handle_portchannel_member_events) {
 }
 
 TEST(relayConfig, handle_vlan_interface_events) {
-    struct ifaddrs *mock_ifaddrs = CreateMockIfaddrs("192.168.5.5", "255.255.255.0", "Vlan100", "192.168.1.2", "Ethernet4");
     int pipe_fds[2];
-    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).WillOnce(DoAll(testing::SetArgPointee<0>(mock_ifaddrs), Return(0)));
-    EXPECT_GLOBAL_CALL(freeifaddrs, freeifaddrs(_)).Times(1);
+    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).Times(0);
     EXPECT_GLOBAL_CALL(write, write(_, _, _))
                      .Times(AtLeast(1))
                      .WillRepeatedly(Invoke(RealWrite));
@@ -989,6 +937,10 @@ TEST(relayConfig, handle_vlan_interface_events) {
 
     vlans["Vlan100"].client_sock = -1;
     vlan_intf_config->vlan = "Vlan100";
+    vlan_intf_config->link_address.sin_family = AF_INET;
+    vlan_intf_config->link_address.sin_addr.s_addr = inet_addr("192.168.5.5");
+    vlan_intf_config->link_address_netmask.sin_family = AF_INET;
+    vlan_intf_config->link_address_netmask.sin_addr.s_addr = inet_addr("255.255.255.0");
 
     event.msg = static_cast<void *>(vlan_intf_config);
 
@@ -1002,7 +954,6 @@ TEST(relayConfig, handle_vlan_interface_events) {
 
     close(pipe_fds[0]);
     close(pipe_fds[1]);
-    FreeMockIfaddrs(mock_ifaddrs);
 }
 
 TEST(relayConfig, handle_port_table_events) {
@@ -1263,6 +1214,7 @@ TEST(DHCPMgrTest, process_vlan_interface_address_notifications) {
 }
 
 TEST(DHCPMgrTest, address_updates_refresh_vlan_without_changing_routing_context) {
+    // Each case is a CONFIG_DB VLAN_INTERFACE change followed by intfmgrd's STATE_DB update.
     const struct {
         const char *key_suffix;
         const char *operation;
@@ -1270,6 +1222,7 @@ TEST(DHCPMgrTest, address_updates_refresh_vlan_without_changing_routing_context)
         const char *netmask;
     } address_cases[] = {
         {"192.0.2.1/24", "SET", "192.0.2.1", "255.255.255.0"},
+        {"192.0.2.1/24", "DEL", nullptr, nullptr},
         {"192.0.2.2/25", "SET", "192.0.2.2", "255.255.255.128"},
         {"2001:db8::1/64", "SET", "192.0.2.2", "255.255.255.128"},
         {"2001:db8::1/64", "DEL", "192.0.2.2", "255.255.255.128"},
@@ -1277,18 +1230,16 @@ TEST(DHCPMgrTest, address_updates_refresh_vlan_without_changing_routing_context)
         {"192.0.2.3/24", "SET", "192.0.2.3", "255.255.255.0"},
     };
     const std::string client_contexts[] = {"default", "VrfRed", "VnetBlue"};
-    const auto event_count = 2 * std::size(client_contexts) * std::size(address_cases);
-    DHCPMgr dhcp_mgr;
+    size_t events_per_sequence = 0;
+    for (const auto &address_case : address_cases) {
+        // CONFIG_DB IPv4 changes and every STATE_DB change each send one update.
+        events_per_sequence += strchr(address_case.key_suffix, ':') ? 1 : 2;
+    }
+    const auto event_count = 2 * std::size(client_contexts) * events_per_sequence;
     ASSERT_TRUE(InitConfigPipeForTest());
     EXPECT_GLOBAL_CALL(write, write(_, _, _)).Times(event_count).WillRepeatedly(Invoke(RealWrite));
-    struct ifaddrs *mock_ifaddrs = nullptr;
-    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).Times(event_count).WillRepeatedly(
-        [&](struct ifaddrs **result) {
-            *result = mock_ifaddrs;
-            return 0;
-        });
-    EXPECT_GLOBAL_CALL(freeifaddrs, freeifaddrs(_)).Times(event_count).WillRepeatedly(
-        [&](struct ifaddrs *result) { EXPECT_EQ(result, mock_ifaddrs); });
+    // Addresses come from CONFIG_DB; the kernel is never consulted.
+    EXPECT_GLOBAL_CALL(getifaddrs, getifaddrs(_)).Times(0);
 
     const std::string vlan = "Vlan4090";
     swss::Table dhcp_table(config_db.get(), "DHCPV4_RELAY");
@@ -1297,6 +1248,7 @@ TEST(DHCPMgrTest, address_updates_refresh_vlan_without_changing_routing_context)
         for (bool server_override : {false, true}) {
             const std::string server_vrf = server_override ? "VrfServer" : client_vrf;
             SCOPED_TRACE(client_vrf + " -> " + server_vrf);
+            DHCPMgr dhcp_mgr;
             dhcp_table.del(vlan);
             if (server_override) {
                 dhcp_table.set(vlan, {{"server_vrf", server_vrf}});
@@ -1307,29 +1259,32 @@ TEST(DHCPMgrTest, address_updates_refresh_vlan_without_changing_routing_context)
             config.vrf = server_vrf;
             config.vrf_sock = -1;
             config.source_interface = "Loopback0";
+            config.src_intf_sel_addr.sin_family = AF_INET;
+            config.src_intf_sel_addr.sin_addr.s_addr = inet_addr("10.1.0.32");
             vlans_copy[vlan] = config;
             vlan_vrf_map[vlan] = client_vrf;
 
             for (const auto &address_case : address_cases) {
                 SCOPED_TRACE(std::string(address_case.operation) + " " + address_case.key_suffix);
-                mock_ifaddrs = CreateMockIfaddrs(
-                    address_case.address ? address_case.address : "0.0.0.0",
-                    address_case.netmask ? address_case.netmask : "0.0.0.0",
-                    vlan, "10.1.0.32", "Loopback0");
-                if (!address_case.address) {
-                    delete reinterpret_cast<sockaddr_in *>(mock_ifaddrs->ifa_addr);
-                    mock_ifaddrs->ifa_addr = nullptr;
+                const std::string key = vlan + "|" + address_case.key_suffix;
+                std::deque<swss::KeyOpFieldsValuesTuple> config_entries;
+                config_entries.emplace_back(key, address_case.operation, std::vector<swss::FieldValueTuple>{});
+                dhcp_mgr.process_interface_notification(config_entries);
+                std::deque<swss::KeyOpFieldsValuesTuple> state_entries;
+                std::vector<swss::FieldValueTuple> state_fields{{"vrf", "NotAnAddressContext"}};
+                if (std::string(address_case.operation) == "SET") {
+                    state_fields.emplace_back("state", "ok");
                 }
-                // UNIT_TEST uses fd 1 as a socket sentinel; do not close stdout on the next refresh.
-                config.client_sock = -1;
-                std::deque<swss::KeyOpFieldsValuesTuple> entries;
-                entries.emplace_back(vlan + "|" + address_case.key_suffix, address_case.operation,
-                                     std::vector<swss::FieldValueTuple>{{"vrf", "NotAnAddressContext"}});
-                dhcp_mgr.process_vlan_interface_notification(entries);
-                pollfd readiness{config_pipe[0], POLLIN, 0};
-                const int ready = poll(&readiness, 1, 0);
-                EXPECT_EQ(ready, 1);
-                if (ready > 0 && (readiness.revents & POLLIN)) {
+                state_entries.emplace_back(key, address_case.operation, state_fields);
+                dhcp_mgr.process_interface_state_notification(state_entries);
+                dhcp_mgr.process_vlan_interface_notification(state_entries);
+                for (;;) {
+                    pollfd readiness{config_pipe[0], POLLIN, 0};
+                    if (poll(&readiness, 1, 0) != 1) {
+                        break;
+                    }
+                    // UNIT_TEST uses fd 1 as a socket sentinel; do not close stdout on the next refresh.
+                    config.client_sock = -1;
                     config_event_callback(config_pipe[0], 0, &runtime_vlans);
                 }
 
@@ -1343,8 +1298,6 @@ TEST(DHCPMgrTest, address_updates_refresh_vlan_without_changing_routing_context)
                 EXPECT_EQ(config.vrf, server_vrf);
                 EXPECT_EQ(config.vrf_sock, -1);
                 EXPECT_EQ(vlans_copy.at(vlan).vrf, server_vrf);
-                FreeMockIfaddrs(mock_ifaddrs);
-                mock_ifaddrs = nullptr;
             }
         }
     }
@@ -1355,6 +1308,269 @@ TEST(DHCPMgrTest, address_updates_refresh_vlan_without_changing_routing_context)
     close(config_pipe[0]);
     close(config_pipe[1]);
     config_pipe[0] = config_pipe[1] = -1;
+}
+
+static std::unique_ptr<relay_config> read_relay_message(event_type expected_type) {
+    event_config event{};
+    if (read(config_pipe[0], &event, sizeof(event)) != static_cast<ssize_t>(sizeof(event))) {
+        ADD_FAILURE() << "no message on config_pipe";
+        return nullptr;
+    }
+    EXPECT_EQ(event.type, expected_type);
+    return std::unique_ptr<relay_config>(static_cast<relay_config *>(event.msg));
+}
+
+static void expect_no_relay_message() {
+    pollfd readiness{config_pipe[0], POLLIN, 0};
+    EXPECT_EQ(poll(&readiness, 1, 0), 0);
+}
+
+// One interface-table batch; STATE_DB SETs carry state=ok as intfmgrd writes them.
+static std::deque<swss::KeyOpFieldsValuesTuple> intf_batch(
+        const std::vector<std::pair<std::string, std::string>> &ops, bool state_db) {
+    std::deque<swss::KeyOpFieldsValuesTuple> entries;
+    for (const auto &op : ops) {
+        std::vector<swss::FieldValueTuple> fields;
+        if (state_db && op.second == "SET") {
+            fields.emplace_back("state", "ok");
+        }
+        entries.emplace_back(op.first, op.second, fields);
+    }
+    return entries;
+}
+
+TEST(DHCPMgrTest, source_interface_address_waits_for_state_db) {
+    DHCPMgr dhcp_mgr;
+    ASSERT_TRUE(InitConfigPipeForTest());
+    EXPECT_GLOBAL_CALL(write, write(_, _, _)).Times(5).WillRepeatedly(Invoke(RealWrite));
+    m_config.is_dualTor = false;
+    vlans_copy.clear();
+    const std::string vlan = "Vlan4091";
+
+    // Loopback0's address arrives before any VLAN uses it, as in one large config batch.
+    auto entries = intf_batch({{"Loopback0|10.1.0.32/32", "SET"}, {"Loopback0|fc00:1::32/128", "SET"}}, false);
+    dhcp_mgr.process_interface_notification(entries);
+    expect_no_relay_message();
+
+    // Configured but not yet programmed: the relay config carries no source address.
+    entries.clear();
+    entries.emplace_back(vlan, "SET", std::vector<swss::FieldValueTuple>{
+        {"dhcpv4_servers", "192.0.2.1"}, {"source_interface", "Loopback0"}});
+    dhcp_mgr.process_relay_notification(entries);
+    auto config = read_relay_message(DHCPv4_RELAY_CONFIG_UPDATE);
+    ASSERT_NE(config, nullptr);
+    EXPECT_EQ(config->source_interface, "Loopback0");
+    EXPECT_EQ(config->src_intf_sel_addr.sin_addr.s_addr, INADDR_ANY);
+
+    // STATE_DB reports it programmed: the address is sent.
+    entries = intf_batch({{"Loopback0|10.1.0.32/32", "SET"}}, true);
+    dhcp_mgr.process_interface_state_notification(entries);
+    auto update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_EQ(update->vlan, vlan);
+    EXPECT_TRUE(update->is_add);
+    EXPECT_EQ(update->src_intf_sel_addr.sin_addr.s_addr, inet_addr("10.1.0.32"));
+    expect_no_relay_message();
+
+    // An address change in one CONFIG_DB batch sends one update: none until .33 is programmed.
+    entries = intf_batch({{"Loopback0|10.1.0.32/32", "DEL"}, {"Loopback0|10.1.0.33/32", "SET"}}, false);
+    dhcp_mgr.process_interface_notification(entries);
+    update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_FALSE(update->is_add);
+    EXPECT_EQ(update->src_intf_sel_addr.sin_addr.s_addr, INADDR_ANY);
+    expect_no_relay_message();
+
+    entries = intf_batch({{"Loopback0|10.1.0.33/32", "SET"}, {"Loopback0|10.1.0.32/32", "DEL"}}, true);
+    dhcp_mgr.process_interface_state_notification(entries);
+    update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_TRUE(update->is_add);
+    EXPECT_EQ(update->src_intf_sel_addr.sin_addr.s_addr, inet_addr("10.1.0.33"));
+    expect_no_relay_message();
+
+    entries = intf_batch({{"Loopback0|10.1.0.33/32", "DEL"}}, false);
+    dhcp_mgr.process_interface_notification(entries);
+    update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_FALSE(update->is_add);
+    EXPECT_EQ(update->src_intf_sel_addr.sin_addr.s_addr, INADDR_ANY);
+
+    vlans_copy.erase(vlan);
+}
+
+TEST(DHCPMgrTest, source_interface_requires_one_primary_address) {
+    DHCPMgr dhcp_mgr;
+    ASSERT_TRUE(InitConfigPipeForTest());
+    EXPECT_GLOBAL_CALL(write, write(_, _, _)).Times(2).WillRepeatedly(Invoke(RealWrite));
+    m_config.is_dualTor = false;
+    vlans_copy.clear();
+    std::deque<swss::KeyOpFieldsValuesTuple> entries;
+    entries.emplace_back("Loopback0|10.1.0.32/32", "SET", std::vector<swss::FieldValueTuple>{});
+    entries.emplace_back("Loopback0|10.1.0.33/32", "SET", std::vector<swss::FieldValueTuple>{});
+    entries.emplace_back("Vlan4092|192.0.2.1/25", "SET", std::vector<swss::FieldValueTuple>{});
+    entries.emplace_back("Vlan4092|192.0.2.129/25", "SET",
+                         std::vector<swss::FieldValueTuple>{{"secondary", "true"}});
+    dhcp_mgr.process_interface_notification(entries);
+    entries = intf_batch({{"Loopback0|10.1.0.32/32", "SET"}, {"Loopback0|10.1.0.33/32", "SET"},
+                          {"Vlan4092|192.0.2.1/25", "SET"}, {"Vlan4092|192.0.2.129/25", "SET"}}, true);
+    dhcp_mgr.process_interface_state_notification(entries);
+    expect_no_relay_message();
+
+    const struct {
+        const char *vlan;
+        const char *source_interface;
+        in_addr_t expected_addr;
+    } cases[] = {
+        // Two unmarked addresses do not identify a primary, so none is used.
+        {"Vlan4093", "Loopback0", INADDR_ANY},
+        // The secondary marker identifies Vlan4092's primary address.
+        {"Vlan4094", "Vlan4092", inet_addr("192.0.2.1")},
+    };
+    for (const auto &test_case : cases) {
+        SCOPED_TRACE(test_case.vlan);
+        entries.clear();
+        entries.emplace_back(test_case.vlan, "SET", std::vector<swss::FieldValueTuple>{
+            {"dhcpv4_servers", "192.0.2.10"}, {"source_interface", test_case.source_interface}});
+        dhcp_mgr.process_relay_notification(entries);
+        auto config = read_relay_message(DHCPv4_RELAY_CONFIG_UPDATE);
+        ASSERT_NE(config, nullptr);
+        EXPECT_EQ(config->source_interface, test_case.source_interface);
+        EXPECT_EQ(config->src_intf_sel_addr.sin_addr.s_addr, test_case.expected_addr);
+        vlans_copy.erase(test_case.vlan);
+    }
+}
+
+TEST(DHCPMgrTest, source_interface_prefix_length_change) {
+    DHCPMgr dhcp_mgr;
+    ASSERT_TRUE(InitConfigPipeForTest());
+    EXPECT_GLOBAL_CALL(write, write(_, _, _)).Times(3).WillRepeatedly(Invoke(RealWrite));
+    m_config.is_dualTor = false;
+    vlans_copy.clear();
+    const std::string vlan = "Vlan4085";
+    auto entries = intf_batch({{"Vlan4086|192.0.2.1/25", "SET"}}, false);
+    dhcp_mgr.process_interface_notification(entries);
+    entries = intf_batch({{"Vlan4086|192.0.2.1/25", "SET"}}, true);
+    dhcp_mgr.process_interface_state_notification(entries);
+
+    entries.clear();
+    entries.emplace_back(vlan, "SET", std::vector<swss::FieldValueTuple>{
+        {"dhcpv4_servers", "192.0.2.10"}, {"source_interface", "Vlan4086"}});
+    dhcp_mgr.process_relay_notification(entries);
+    auto config = read_relay_message(DHCPv4_RELAY_CONFIG_UPDATE);
+    ASSERT_NE(config, nullptr);
+    EXPECT_EQ(config->src_intf_sel_addr.sin_addr.s_addr, inet_addr("192.0.2.1"));
+
+    // Same address, new length, with the new key written before the old one is deleted.
+    entries = intf_batch({{"Vlan4086|192.0.2.1/26", "SET"}, {"Vlan4086|192.0.2.1/25", "DEL"}}, false);
+    dhcp_mgr.process_interface_notification(entries);
+    auto update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_EQ(update->src_intf_sel_addr.sin_addr.s_addr, INADDR_ANY);
+
+    entries = intf_batch({{"Vlan4086|192.0.2.1/26", "SET"}, {"Vlan4086|192.0.2.1/25", "DEL"}}, true);
+    dhcp_mgr.process_interface_state_notification(entries);
+    update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_TRUE(update->is_add);
+    EXPECT_EQ(update->src_intf_sel_addr.sin_addr.s_addr, inet_addr("192.0.2.1"));
+
+    vlans_copy.erase(vlan);
+}
+
+TEST(DHCPMgrTest, dual_tor_source_interface_is_loopback0) {
+    DHCPMgr dhcp_mgr;
+    ASSERT_TRUE(InitConfigPipeForTest());
+    // One relay config, then a mode message plus one VLAN update for each mode change.
+    EXPECT_GLOBAL_CALL(write, write(_, _, _)).Times(5).WillRepeatedly(Invoke(RealWrite));
+    const metadata_config saved_config = m_config;
+    m_config.is_dualTor = true;
+    vlans_copy.clear();
+    const std::string vlan = "Vlan4088";
+    auto entries = intf_batch({{"Loopback0|10.1.0.32/32", "SET"}}, false);
+    dhcp_mgr.process_interface_notification(entries);
+    entries = intf_batch({{"Loopback0|10.1.0.32/32", "SET"}}, true);
+    dhcp_mgr.process_interface_state_notification(entries);
+
+    // DualToR relay config has no source_interface; Loopback0 is implied.
+    entries.clear();
+    entries.emplace_back(vlan, "SET", std::vector<swss::FieldValueTuple>{{"dhcpv4_servers", "192.0.2.1"}});
+    dhcp_mgr.process_relay_notification(entries);
+    auto config = read_relay_message(DHCPv4_RELAY_CONFIG_UPDATE);
+    ASSERT_NE(config, nullptr);
+    EXPECT_EQ(config->source_interface, "Loopback0");
+    EXPECT_EQ(config->src_intf_sel_addr.sin_addr.s_addr, inet_addr("10.1.0.32"));
+    EXPECT_TRUE(vlans_copy.at(vlan).source_interface.empty());
+
+    // Removing the DualToR subtype restores the configured, empty, source interface.
+    entries.clear();
+    entries.emplace_back("localhost", "SET", std::vector<swss::FieldValueTuple>{{"hostname", "switch1"}});
+    dhcp_mgr.process_device_metadata_notification(entries);
+    auto mode = read_relay_message(DHCPv4_RELAY_DUAL_TOR_UPDATE);
+    ASSERT_NE(mode, nullptr);
+    EXPECT_FALSE(mode->is_add);
+    auto update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_EQ(update->vlan, vlan);
+    EXPECT_TRUE(update->source_interface.empty());
+    EXPECT_FALSE(update->is_add);
+
+    entries.clear();
+    entries.emplace_back("localhost", "SET", std::vector<swss::FieldValueTuple>{{"subtype", "DualToR"}});
+    dhcp_mgr.process_device_metadata_notification(entries);
+    mode = read_relay_message(DHCPv4_RELAY_DUAL_TOR_UPDATE);
+    ASSERT_NE(mode, nullptr);
+    EXPECT_TRUE(mode->is_add);
+    update = read_relay_message(DHCPv4_RELAY_INTERFACE_UPDATE);
+    ASSERT_NE(update, nullptr);
+    EXPECT_EQ(update->source_interface, "Loopback0");
+    EXPECT_TRUE(update->is_add);
+    EXPECT_EQ(update->src_intf_sel_addr.sin_addr.s_addr, inet_addr("10.1.0.32"));
+
+    m_config = saved_config;
+    vlans_copy.erase(vlan);
+}
+
+TEST(DHCPMgrTest, vlan_address_comes_from_config_db) {
+    DHCPMgr dhcp_mgr;
+    ASSERT_TRUE(InitConfigPipeForTest());
+    EXPECT_GLOBAL_CALL(write, write(_, _, _)).Times(2).WillRepeatedly(Invoke(RealWrite));
+    m_config.is_dualTor = false;
+    vlans_copy.clear();
+    const std::string vlan = "Vlan4087";
+    std::deque<swss::KeyOpFieldsValuesTuple> entries;
+    entries.emplace_back(vlan + "|192.0.2.1/25", "SET", std::vector<swss::FieldValueTuple>{});
+    entries.emplace_back(vlan + "|192.0.2.129/25", "SET",
+                         std::vector<swss::FieldValueTuple>{{"secondary", "true"}});
+    dhcp_mgr.process_interface_notification(entries);
+    entries = intf_batch({{vlan + "|192.0.2.1/25", "SET"}, {vlan + "|192.0.2.129/25", "SET"}}, true);
+    dhcp_mgr.process_interface_state_notification(entries);
+    expect_no_relay_message();
+
+    entries.clear();
+    entries.emplace_back(vlan, "SET", std::vector<swss::FieldValueTuple>{{"dhcpv4_servers", "192.0.2.10"}});
+    dhcp_mgr.process_relay_notification(entries);
+    auto config = read_relay_message(DHCPv4_RELAY_CONFIG_UPDATE);
+    ASSERT_NE(config, nullptr);
+    EXPECT_EQ(config->link_address.sin_addr.s_addr, inet_addr("192.0.2.1"));
+    EXPECT_EQ(config->link_address_netmask.sin_addr.s_addr, inet_addr("255.255.255.128"));
+
+    // Deleting the primary leaves a single address, which is then used.
+    entries.clear();
+    entries.emplace_back(vlan + "|192.0.2.1/25", "DEL", std::vector<swss::FieldValueTuple>{});
+    dhcp_mgr.process_interface_notification(entries);
+    event_config event{};
+    ASSERT_EQ(read(config_pipe[0], &event, sizeof(event)), static_cast<ssize_t>(sizeof(event)));
+    ASSERT_EQ(event.type, DHCPv4_RELAY_VLAN_INTERFACE_UPDATE);
+    std::unique_ptr<vlan_interface_config> update(static_cast<vlan_interface_config *>(event.msg));
+    ASSERT_NE(update, nullptr);
+    EXPECT_EQ(update->vlan, vlan);
+    EXPECT_TRUE(update->vrf.empty());
+    EXPECT_EQ(update->link_address.sin_addr.s_addr, inet_addr("192.0.2.129"));
+    EXPECT_EQ(update->link_address_netmask.sin_addr.s_addr, inet_addr("255.255.255.128"));
+    expect_no_relay_message();
+
+    vlans_copy.erase(vlan);
 }
 
 TEST(DHCPMgrTest, process_portchannel_member_events) {
@@ -1791,6 +2007,7 @@ static relay_config make_option_overflow_config(bool vss_required) {
     config.vrf = vss_required ? "Vrf02" : "Vrf01";
     config.vrf_selection_opt = "enable";
     config.link_address.sin_addr.s_addr = inet_addr("192.168.10.10");
+    config.client_sock = 1;  // UNIT_TEST socket sentinel: the VLAN address is bound
     config.link_address_netmask.sin_addr.s_addr = inet_addr("255.255.255.0");
 
     struct sockaddr_in addr = {0};
@@ -2046,6 +2263,7 @@ TEST(DHCPRelayTest, from_client) {
     config.servers_sock = {addr};
     config.servers = {"192.168.20.100"};
     config.link_address.sin_addr.s_addr = inet_addr("192.168.10.10");
+    config.client_sock = 1;  // UNIT_TEST socket sentinel: the VLAN address is bound
     config.link_address_netmask.sin_addr.s_addr = inet_addr("255.255.255.0");
     config.vrf_selection_opt = "enable";
     config.vrf_sock = 1;
@@ -2096,6 +2314,7 @@ static relay_config make_from_client_giaddr_config(bool use_source_interface) {
     config.source_interface = use_source_interface ? "Loopback0" : "";
     config.src_intf_sel_addr.sin_addr.s_addr = inet_addr("10.1.0.32");
     config.link_address.sin_addr.s_addr = inet_addr("192.168.10.10");
+    config.client_sock = 1;  // UNIT_TEST socket sentinel: the VLAN address is bound
     config.link_address_netmask.sin_addr.s_addr = inet_addr("255.255.255.0");
 
     struct sockaddr_in addr = {0};
@@ -2218,6 +2437,42 @@ TEST(DHCPRelayTest, from_client_unresolved_source_interface_drops_dhcp) {
     EXPECT_EQ(packet.getDhcpHeader()->hops, 0);
 }
 
+static relay_config make_relay_of_relay_config(const std::string &agent_relay_mode);
+
+TEST(DHCPRelayTest, from_client_requires_usable_vlan_address) {
+    const struct {
+        const char *name;
+        bool first_hop;
+        const char *agent_relay_mode;
+        int client_sock;
+        const char *link_address;
+        bool expect_sent;
+    } cases[] = {
+        // A first-hop request with a source interface still carries the VLAN address in link selection.
+        {"first hop, socket not bound", true, "discard", 0, "192.168.10.10", false},
+        {"first hop, no VLAN address", true, "discard", 1, "0.0.0.0", false},
+        {"append with link selection, socket not bound", false, "append", 0, "192.168.10.10", false},
+        // Forwarding another relay's request unchanged does not use the VLAN address.
+        {"forward, socket not bound", false, "forward", 0, "192.168.10.10", true},
+    };
+    for (const auto &test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        auto config = test_case.first_hop ? make_from_client_giaddr_config(true)
+                                          : make_relay_of_relay_config(test_case.agent_relay_mode);
+        config.link_selection_opt = "enable";
+        config.client_sock = test_case.client_sock;
+        config.link_address.sin_addr.s_addr = inet_addr(test_case.link_address);
+        pcpp::DhcpLayer packet(pcpp::DHCP_DISCOVER, pcpp::MacAddress("00:0e:86:11:c0:75"));
+        packet.getDhcpHeader()->gatewayIpAddress = test_case.first_hop ? 0 : inet_addr("192.168.1.1");
+        packet.getDhcpHeader()->magicNumber = DHCP_MAGIC_NUMBER;
+        EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _))
+            .Times(test_case.expect_sent ? 1 : 0)
+            .WillRepeatedly(Return(true));
+        from_client(&packet, config);
+        EXPECT_EQ(packet.getDhcpHeader()->hops, test_case.expect_sent ? 1 : 0);
+    }
+}
+
 /* Helper: build a relay-of-relay packet (giaddr already set) with a pre-existing Option 82. */
 static relay_config make_relay_of_relay_config(const std::string &agent_relay_mode) {
     interface_list.push_back("Ethernet12");
@@ -2234,6 +2489,7 @@ static relay_config make_relay_of_relay_config(const std::string &agent_relay_mo
     config.servers_sock = {addr};
     config.servers = {"192.168.20.100"};
     config.link_address.sin_addr.s_addr = inet_addr("192.168.10.10");
+    config.client_sock = 1;  // UNIT_TEST socket sentinel: the VLAN address is bound
     config.link_address_netmask.sin_addr.s_addr = inet_addr("255.255.255.0");
     vlan_vrf_map["Vlan10"] = "Vrf01";
     m_config.host_mac_addr = "12:32:54:24:95:36";

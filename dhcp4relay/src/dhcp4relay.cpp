@@ -268,112 +268,6 @@ void prepare_relay_server_config(relay_config &interface_config) {
     }
 }
 
-/**
- * @code                        addr_is_primary(const std::string &ifname, const struct in_addr *addr);
- *
- * @brief                       Check if the given IPv4 address is primary on the interface
- *                              by querying ConfigDB. Searches for matching VLAN_INTERFACE
- *                              keys and checks the "secondary" field.
- *
- * @param ifname                interface name (e.g. "Vlan1000")
- * @param addr                  pointer to the IPv4 address to check
- *
- * @return                      true if the address is primary or not found in ConfigDB, false if secondary
- */
-bool addr_is_primary(const std::string &ifname, const struct in_addr *addr) {
-    auto match_pattern = std::string("*") + CFG_VLAN_INTF_TABLE_NAME + "|" + ifname + "|*";
-    auto keys = config_db->keys(match_pattern);
-
-    for (const auto &key : keys) {
-        auto last_bar = key.find_last_of('|');
-        auto last_slash = key.find_last_of('/');
-        if (last_bar == std::string::npos || last_slash == std::string::npos || last_bar >= last_slash) {
-            continue;
-        }
-        auto addr_str = key.substr(last_bar + 1, last_slash - last_bar - 1);
-        struct in_addr curr_addr;
-        if (inet_pton(AF_INET, addr_str.c_str(), &curr_addr) == 1 && curr_addr.s_addr == addr->s_addr) {
-            auto val = config_db->hget(key, "secondary");
-            return val == nullptr || *val != "true";
-        }
-    }
-    return true;
-}
-
-/**
- * @code                        prepare_relay_interface_config(relay_config &interface_config);
- *
- * @brief                       prepare for specified relay interface config: server and link address
- *
- * @param interface_config      pointer to relay config to be prepared
- *
- * @return                      none
- */
-void prepare_relay_interface_config(relay_config &interface_config) {
-    struct ifaddrs *ifa, *ifa_tmp;
-    sockaddr_in intf_addr = {};
-    sockaddr_in net_mask = {};
-    sockaddr_in src_intf_sel = {};
-    bool intf_name_set = false;
-    bool source_intf_sel_opt = false;
-
-    if (getifaddrs(&ifa) == -1) {
-        SWSS_LOG_ERROR("[DHCPV4_RELAY] getifaddrs: Unable to get network interfaces, error: %s", strerror(errno));
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(m_config_mutex);
-        if (m_config.is_dualTor) {
-            /* If DualTor is enabled, we set source interface to "Loopback0"
-               and link_selection option will be enabled during encoding if is_dualTor is enabled */
-            interface_config.source_interface = "Loopback0";
-            SWSS_LOG_INFO("[DHCPV4_INFO][DualTor] %s: link_selection_opt is enabled and source interface is set to %s",
-                   interface_config.vlan.c_str(), interface_config.source_interface.c_str());
-        }
-    }
-
-    if (interface_config.source_interface.length() > 0) {
-        SWSS_LOG_INFO("[DHCPV4_INFO] source interface addr is set to %s",
-               interface_config.source_interface.c_str());
-    } else {
-        /* This flag is used to make sure source interface address is copied to config cache
-           if source interface selection is not set with interface we set this flag true
-           and we wont copy any source interface selection related information
-         */
-        source_intf_sel_opt = true;
-    }
-
-    ifa_tmp = ifa;
-    while (ifa_tmp) {
-        if (ifa_tmp->ifa_addr && ifa_tmp->ifa_addr->sa_family == AF_INET) {
-            struct sockaddr_in *in = (struct sockaddr_in *)ifa_tmp->ifa_addr;
-            struct sockaddr_in *mask = (struct sockaddr_in *)ifa_tmp->ifa_netmask;
-            if (strcmp(ifa_tmp->ifa_name, interface_config.vlan.c_str()) == 0) {
-                if (addr_is_primary(interface_config.vlan, &in->sin_addr)) {
-                    intf_addr = *in;
-                    net_mask = *mask;
-                    intf_name_set = true;
-                }
-            }
-	    if ((!source_intf_sel_opt) &&
-                (strcmp(ifa_tmp->ifa_name, interface_config.source_interface.c_str()) == 0)) {
-                src_intf_sel = *in;
-                source_intf_sel_opt = true;
-            }
-        }
-        if (intf_name_set && source_intf_sel_opt) {
-            break;
-        }
-        ifa_tmp = ifa_tmp->ifa_next;
-    }
-    freeifaddrs(ifa);
-
-    interface_config.link_address = intf_addr;
-    interface_config.link_address_netmask = net_mask;
-    interface_config.src_intf_sel_addr = src_intf_sel;
-}
-
 int prepare_vrf_sockets(relay_config &config) {
     /* Open a socket per server VRF, check socket is already available for that VRF */
     int vrf_sock = -1;
@@ -425,9 +319,11 @@ int prepare_vrf_sockets(relay_config &config) {
 /**
  * @code                prepare_vlan_sockets(relay_config &config);
  *
- * @brief               prepare vlan L3 socket for sending replies to clients.
- *                      Returns -1 if no IPv4 address is assigned yet (deferred creation);
- *                      the socket will be created when a VLAN_INTERFACE_UPDATE event arrives.
+ * @brief               prepare vlan L3 socket for sending replies to clients, bound to
+ *                      the VLAN's CONFIG_DB address in config.link_address.
+ *                      Returns -1 if the VLAN has no address yet or the kernel does not
+ *                      have it yet (deferred creation); the socket is created on a later
+ *                      VLAN_INTERFACE_UPDATE event.
  *
  * @param config        relay config whose client_sock will be set on success
  *
@@ -437,37 +333,14 @@ int prepare_vlan_sockets(relay_config &config) {
 #ifdef UNIT_TEST
     config.client_sock = 1;
 #else
-    struct ifaddrs *ifa, *ifa_tmp;
-    sockaddr_in client_addr = {0};
-    bool bind_client_addr = false;
-
-    if (getifaddrs(&ifa) == -1) {
-        SWSS_LOG_WARN("[DHCPV4_RELAY] getifaddrs: Unable to get network interfaces with %s", strerror(errno));
-        return -1;
-    }
-
-    ifa_tmp = ifa;
-    while (ifa_tmp) {
-        if (ifa_tmp->ifa_addr && (ifa_tmp->ifa_addr->sa_family == AF_INET)) {
-            if (strcmp(ifa_tmp->ifa_name, config.vlan.c_str()) == 0) {
-                struct sockaddr_in *in = (struct sockaddr_in *)ifa_tmp->ifa_addr;
-                if (addr_is_primary(config.vlan, &in->sin_addr)) {
-                    bind_client_addr = true;
-                    client_addr = *in;
-                    client_addr.sin_family = AF_INET;
-                    client_addr.sin_port = htons(RELAY_PORT);
-                    break;
-                }
-            }
-        }
-        ifa_tmp = ifa_tmp->ifa_next;
-    }
-    freeifaddrs(ifa);
-
-    if (!bind_client_addr) {
+    if (config.link_address.sin_addr.s_addr == INADDR_ANY) {
         SWSS_LOG_NOTICE("[DHCPV4_RELAY] No IPv4 address on interface %s, deferring socket creation", config.vlan.c_str());
         return -1;
     }
+
+    sockaddr_in client_addr = config.link_address;
+    client_addr.sin_family = AF_INET;
+    client_addr.sin_port = htons(RELAY_PORT);
 
     int client_sock = 0;
     if ((client_sock = socket(AF_INET, SOCK_DGRAM, 0)) == -1) {
@@ -489,8 +362,16 @@ int prepare_vlan_sockets(relay_config &config) {
     }
 
     if (bind(client_sock, (sockaddr *)&client_addr, sizeof(client_addr)) == -1) {
-        SWSS_LOG_ERROR("[DHCPV4_RELAY] bind: Failed to bind socket to IPv4 address on interface %s: %s",
-               config.vlan.c_str(), strerror(errno));
+        int bind_errno = errno;
+        char addr_str[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &client_addr.sin_addr, addr_str, sizeof(addr_str));
+        if (bind_errno == EADDRNOTAVAIL) {
+            SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s is not on interface %s yet, deferring socket creation",
+                   addr_str, config.vlan.c_str());
+        } else {
+            SWSS_LOG_ERROR("[DHCPV4_RELAY] bind: Failed to bind socket to %s on interface %s: %s",
+                   addr_str, config.vlan.c_str(), strerror(bind_errno));
+        }
         close(client_sock);
         return -1;
     }
@@ -722,6 +603,27 @@ bool encode_relay_option82(pcpp::DhcpLayer *dhcp_pkt, relay_config *config) {
     return true;
 }
 
+/* The VLAN address is usable only while the client socket is bound to it. */
+static bool vlan_address_usable(const relay_config &config) {
+    return config.client_sock > 0 && config.link_address.sin_addr.s_addr != INADDR_ANY;
+}
+
+/* Option 82 carries the VLAN address in the link-selection or server-id-override sub-option. */
+static bool option82_uses_vlan_address(const relay_config &config) {
+    bool is_dual_tor;
+    {
+        std::lock_guard<std::mutex> lk(m_config_mutex);
+        is_dual_tor = m_config.is_dualTor;
+    }
+    return is_dual_tor || !config.source_interface.empty() ||
+           config.link_selection_opt == "enable" || config.server_id_override_opt == "enable";
+}
+
+static void drop_without_vlan_address(const relay_config &config) {
+    SWSS_LOG_ERROR("[DHCPV4_RELAY] %s has no usable IPv4 address, dropping DHCP packet", config.vlan.c_str());
+    dhcp_cntr_table.increment_counter(config.vlan, "TX", DHCPv4_MESSAGE_TYPE_DROP);
+}
+
 /**
  * @code                 void from_client(pcpp::DhcpLayer* dhcp_pkt, relay_config *config)
  *
@@ -741,6 +643,11 @@ void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
         const bool is_bootp =
             dhcp_pkt->getDhcpHeader()->magicNumber != DHCP_MAGIC_NUMBER;
 
+        /* A first-hop request carries the VLAN address as giaddr or in option 82. */
+        if (!vlan_address_usable(config)) {
+            drop_without_vlan_address(config);
+            return;
+        }
         /* Non-BOOTP packets can use the VLAN IP or the Loopback0 IP on
          * dual-ToR; BOOTP always uses the VLAN IP. */
         if (!is_bootp && config.source_interface.length() > 0) {
@@ -776,6 +683,11 @@ void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
            forward - Forward the packet unchanged (no Option 82 modification).
            discard - Discard the incoming packet (default).
          */
+        if ((config.agent_relay_mode == "append" || config.agent_relay_mode == "replace") &&
+            option82_uses_vlan_address(config) && !vlan_address_usable(config)) {
+            drop_without_vlan_address(config);
+            return;
+        }
         if (config.agent_relay_mode == "append") {
             if (!encode_relay_option82(dhcp_pkt, &config) && vss_required) {
                 SWSS_LOG_ERROR("[DHCPV4_RELAY] Dropping packet on interface %s:"
@@ -1611,6 +1523,45 @@ void delete_all_relay_configs(std::unordered_map<std::string, relay_config> *vla
 }
 
 /*
+ * Apply the source interface and address the config thread resolved from
+ * CONFIG_DB and STATE_DB. Logs when the VLAN starts using a new address.
+ */
+static void set_source_address(relay_config &config, const std::string &intf, const sockaddr_in &addr) {
+    bool changed = config.source_interface != intf ||
+                   config.src_intf_sel_addr.sin_addr.s_addr != addr.sin_addr.s_addr;
+    config.source_interface = intf;
+    config.src_intf_sel_addr = addr;
+    if (changed && addr.sin_addr.s_addr != INADDR_ANY) {
+        char addr_str[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &addr.sin_addr, addr_str, sizeof(addr_str));
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: source address %s (%s)", config.vlan.c_str(), addr_str, intf.c_str());
+    }
+}
+
+/*
+ * Store the VLAN address the config thread resolved from CONFIG_DB and STATE_DB
+ * and bind the client socket to it. The address is usable only while the socket
+ * is bound; a failed bind leaves it unusable until a later event retries.
+ */
+static void apply_vlan_address(relay_config &config, const sockaddr_in &addr, const sockaddr_in &netmask) {
+    bool changed = config.link_address.sin_addr.s_addr != addr.sin_addr.s_addr;
+    config.link_address = addr;
+    config.link_address_netmask = netmask;
+    if (config.client_sock > 0) {
+        close(config.client_sock);
+        config.client_sock = 0;
+    }
+    if (prepare_vlan_sockets(config) == -1) {
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] VLAN socket not ready for %s, will retry on next event",
+                        config.vlan.c_str());
+    } else if (changed && addr.sin_addr.s_addr != INADDR_ANY) {
+        char addr_str[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &addr.sin_addr, addr_str, sizeof(addr_str));
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: VLAN address %s", config.vlan.c_str(), addr_str);
+    }
+}
+
+/*
  * Apply one CONFIG_DB-derived event to the vlans map. Used both from
  * config_event_callback during normal operation and from loop_relay's
  * predrain that consumes the initial DHCPV4_RELAY snapshot before
@@ -1635,14 +1586,14 @@ static void apply_config_event(const event_config &received_event,
                            servers, VRF, and source interface so the config is complete
                            when VLAN_INTERFACE_UPDATE creates the socket.
                            relay_msg is freed at the end of this block */
-                        if (prepare_vlan_sockets((*vlans)[relay_msg->vlan]) == -1) {
-                            SWSS_LOG_NOTICE("[DHCPV4_RELAY] VLAN socket not ready for %s, will create when IPv4 is assigned",
-                                   relay_msg->vlan.c_str());
-                        }
-                        /* Intially filling the vlan interface IP address. */
-                        if (relay_msg->source_interface.empty()) {
-                            prepare_relay_interface_config((*vlans)[relay_msg->vlan]);
-                        }
+                        apply_vlan_address((*vlans)[relay_msg->vlan], relay_msg->link_address,
+                                           relay_msg->link_address_netmask);
+                    } else if ((*vlans)[relay_msg->vlan].link_address.sin_addr.s_addr !=
+                                   relay_msg->link_address.sin_addr.s_addr ||
+                               (*vlans)[relay_msg->vlan].link_address_netmask.sin_addr.s_addr !=
+                                   relay_msg->link_address_netmask.sin_addr.s_addr) {
+                        apply_vlan_address((*vlans)[relay_msg->vlan], relay_msg->link_address,
+                                           relay_msg->link_address_netmask);
                     }
                     /* Keep struct .vlan in sync with DB (repairs ghosts from INTERFACE_UPDATE ordering). */
                     (*vlans)[relay_msg->vlan].vlan = relay_msg->vlan;
@@ -1659,10 +1610,9 @@ static void apply_config_event(const event_config &received_event,
                             return;
                         }
                     }
-                    if ((*vlans)[relay_msg->vlan].source_interface != relay_msg->source_interface) {
-                        (*vlans)[relay_msg->vlan].source_interface = relay_msg->source_interface;
-                        prepare_relay_interface_config((*vlans)[relay_msg->vlan]);
-                    }
+                    /* The config thread resolves the source interface and its address. */
+                    set_source_address((*vlans)[relay_msg->vlan], relay_msg->source_interface,
+                                       relay_msg->src_intf_sel_addr);
 
                     (*vlans)[relay_msg->vlan].link_selection_opt = relay_msg->link_selection_opt;
                     (*vlans)[relay_msg->vlan].server_id_override_opt = relay_msg->server_id_override_opt;
@@ -1701,11 +1651,8 @@ static void apply_config_event(const event_config &received_event,
                     return;
                 }
                 SWSS_LOG_INFO("[DHCPV4_RELAY] Updating source interface for VLAN %s", relay_msg->vlan.c_str());
-                if (relay_msg->is_add) {
-                    vlans->at(relay_msg->vlan).src_intf_sel_addr = relay_msg->src_intf_sel_addr;
-                } else {
-                    memset(&vlans->at(relay_msg->vlan).src_intf_sel_addr, 0, sizeof(sockaddr_in));
-                }
+                set_source_address(vlans->at(relay_msg->vlan), relay_msg->source_interface,
+                                   relay_msg->is_add ? relay_msg->src_intf_sel_addr : sockaddr_in{});
                 delete relay_msg;
             }
         } else if (received_event.type == DHCPv4_RELAY_VLAN_MEMBER_UPDATE) {
@@ -1739,7 +1686,6 @@ static void apply_config_event(const event_config &received_event,
                        SWSS_LOG_NOTICE("[DHCPV4_RELAY] VLAN socket not ready for %s, will create when IPv4 is assigned",
                               msg->vlan.c_str());
                    }
-                   prepare_relay_interface_config((*vlans)[msg->vlan]);
                    delete msg;
                }
         } else if (received_event.type == DHCPv4_RELAY_PORTCHANNEL_MEMBER_UPDATE) {
@@ -1762,15 +1708,7 @@ static void apply_config_event(const event_config &received_event,
                    if (!msg->vrf.empty()) {
                        vlan_vrf_map[msg->vlan] = msg->vrf;
                    } else {
-                      if ((*vlans)[msg->vlan].client_sock > 0) {
-                          close((*vlans)[msg->vlan].client_sock);
-                          (*vlans)[msg->vlan].client_sock = 0;
-                      }
-                      if (prepare_vlan_sockets((*vlans)[msg->vlan]) == -1) {
-                          SWSS_LOG_NOTICE("[DHCPV4_RELAY] VLAN socket not ready for %s, will retry on next event",
-                                          msg->vlan.c_str());
-                      }
-                      prepare_relay_interface_config((*vlans)[msg->vlan]);
+                      apply_vlan_address((*vlans)[msg->vlan], msg->link_address, msg->link_address_netmask);
                    }
 
                    std::string value;
@@ -1820,17 +1758,13 @@ static void apply_config_event(const event_config &received_event,
                 if (relay_msg->is_add) {
                     set_dual_tor_enabled(true);
                     refresh_mux_port_state();
-                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Adding link-selection and source-interface as Loopback0 for existing vlans");
+                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Enabled; the config thread resends each VLAN's source interface");
                 } else {
-                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Deleting/Restoring link-selection and source-interface configs for existing vlans");
+                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Disabled; restoring link-selection configs for existing vlans");
                     set_dual_tor_enabled(false);
                     mux_port_state.clear();
-                }
 
-                for (auto& vlan : *vlans) {
-                    if (relay_msg->is_add) {
-                            prepare_relay_interface_config(vlan.second);
-                    } else {
+                    for (auto& vlan : *vlans) {
                         std::shared_ptr<swss::Table> v4_relay_intf_tbl = std::make_shared<swss::Table>(config_db.get(), "DHCPV4_RELAY");
                         std::string value;
 
@@ -1844,17 +1778,6 @@ static void apply_config_event(const event_config &received_event,
                             // link_selection key not found in DB, clear the value
                             vlan.second.link_selection_opt.clear();
                         }
-
-                        v4_relay_intf_tbl->hget(vlan.second.vlan, SOURCE_INTERFACE_FIELD, value);
-                        // Check if "source_interface" is present
-                        if (value.length() > 0) {
-                            // Fetch the value of "source_interface" from the database
-                            vlan.second.source_interface = value;
-                        } else {
-                            // source_interface key not found in DB, clear the value
-                            vlan.second.source_interface.clear();
-                        }
-                        prepare_relay_interface_config(vlan.second);
                     }
                 }
                 delete relay_msg;
