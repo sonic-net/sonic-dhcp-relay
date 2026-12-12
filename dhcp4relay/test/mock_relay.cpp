@@ -2281,6 +2281,111 @@ TEST(DHCPRelayTest, from_client_relay_of_relay_replace) {
     from_client(&dhcpLayer, config);
 }
 
+static const std::vector<uint8_t> client_option82 = {OPTION82_SUBOPT_CIRCUIT_ID, 3, 'c', 'l', 'i'};
+
+static std::vector<std::vector<uint8_t>> option82_values(pcpp::DhcpLayer &dhcpLayer) {
+    std::vector<std::vector<uint8_t>> values;
+    for (auto option = dhcpLayer.getFirstOptionData();
+         option.isNotNull() && option.getType() != pcpp::DHCPOPT_END;
+         option = dhcpLayer.getNextOptionData(option)) {
+        if (option.getType() == pcpp::DHCPOPT_DHCP_AGENT_OPTIONS) {
+            values.emplace_back(option.getValue(), option.getValue() + option.getDataSize());
+        }
+    }
+    return values;
+}
+
+/* agent_relay_mode=replace removes every existing Option 82 copy, as ISC dhcrelay does. */
+TEST(DHCPRelayTest, from_client_relay_of_relay_replace_removes_every_option82) {
+    relay_config config = make_relay_of_relay_config("replace");
+    pcpp::DhcpLayer dhcpLayer(pcpp::DHCP_DISCOVER, pcpp::MacAddress("00:0e:86:11:c0:75"));
+    dhcpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr("192.168.1.1");
+    dhcpLayer.getDhcpHeader()->magicNumber = DHCP_MAGIC_NUMBER;
+    for (int i = 0; i < 2; i++) {
+        ASSERT_TRUE(dhcpLayer.addOption(pcpp::DhcpOptionBuilder(
+            pcpp::DHCPOPT_DHCP_AGENT_OPTIONS, client_option82.data(),
+            static_cast<uint8_t>(client_option82.size()))).isNotNull());
+    }
+
+    EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).WillOnce(Return(true));
+    from_client(&dhcpLayer, config);
+
+    EXPECT_EQ(dhcpLayer.getDhcpHeader()->gatewayIpAddress, inet_addr("192.168.1.1"));
+    auto values = option82_values(dhcpLayer);
+    ASSERT_EQ(values.size(), 1u);
+    EXPECT_NE(values[0], client_option82);
+}
+
+/* A first-hop request (zero giaddr) that already carries Option 82 is dropped
+   unchanged, whatever agent_relay_mode is. */
+static void expect_first_hop_option82_dropped(const std::string &agent_relay_mode) {
+    relay_config config = make_relay_of_relay_config(agent_relay_mode);
+    pcpp::DhcpLayer dhcpLayer(pcpp::DHCP_DISCOVER, pcpp::MacAddress("00:0e:86:11:c0:75"));
+    dhcpLayer.getDhcpHeader()->hops = 0;
+    dhcpLayer.getDhcpHeader()->gatewayIpAddress = 0;
+    dhcpLayer.getDhcpHeader()->magicNumber = DHCP_MAGIC_NUMBER;
+    ASSERT_TRUE(dhcpLayer.addOption(pcpp::DhcpOptionBuilder(
+        pcpp::DHCPOPT_DHCP_AGENT_OPTIONS, client_option82.data(),
+        static_cast<uint8_t>(client_option82.size()))).isNotNull());
+    const size_t original_header_len = dhcpLayer.getHeaderLen();
+
+    EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).Times(0);
+    from_client(&dhcpLayer, config);
+
+    EXPECT_EQ(dhcpLayer.getDhcpHeader()->gatewayIpAddress, 0u);
+    EXPECT_EQ(dhcpLayer.getDhcpHeader()->hops, 0);
+    EXPECT_EQ(dhcpLayer.getHeaderLen(), original_header_len);
+    EXPECT_EQ(option82_values(dhcpLayer), std::vector<std::vector<uint8_t>>{client_option82});
+}
+
+TEST(DHCPRelayTest, from_client_first_hop_with_option82_dropped_append) {
+    expect_first_hop_option82_dropped("append");
+}
+
+TEST(DHCPRelayTest, from_client_first_hop_with_option82_dropped_replace) {
+    expect_first_hop_option82_dropped("replace");
+}
+
+TEST(DHCPRelayTest, from_client_first_hop_with_option82_dropped_forward) {
+    expect_first_hop_option82_dropped("forward");
+}
+
+TEST(DHCPRelayTest, from_client_first_hop_with_option82_dropped_discard) {
+    expect_first_hop_option82_dropped("discard");
+}
+
+/* Bytes after END are not options, so Option 82-like bytes there do not cause a drop. */
+TEST(DHCPRelayTest, from_client_first_hop_ignores_option82_after_end) {
+    relay_config config = make_relay_of_relay_config("discard");
+    const uint8_t options[] = {
+        static_cast<uint8_t>(pcpp::DHCPOPT_DHCP_MESSAGE_TYPE), 1,
+        static_cast<uint8_t>(pcpp::DHCP_DISCOVER),
+        static_cast<uint8_t>(pcpp::DHCPOPT_PAD),
+        static_cast<uint8_t>(pcpp::DHCPOPT_END),
+        static_cast<uint8_t>(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS), 2, 1, 0,
+    };
+    const size_t packet_len = sizeof(pcpp::dhcp_header) + sizeof(options);
+    auto *packet = new uint8_t[packet_len]();
+    auto *dhcp_header = reinterpret_cast<pcpp::dhcp_header *>(packet);
+    dhcp_header->magicNumber = DHCP_MAGIC_NUMBER;
+    memcpy(packet + sizeof(pcpp::dhcp_header), options, sizeof(options));
+    pcpp::DhcpLayer dhcpLayer(packet, packet_len, nullptr, nullptr);
+
+    EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).WillOnce([&config]
+            (int, uint8_t *hdr, struct sockaddr_in, uint32_t, in_addr, bool, bool) {
+        auto *forwarded_header = reinterpret_cast<pcpp::dhcp_header *>(hdr);
+        EXPECT_EQ(forwarded_header->gatewayIpAddress,
+                  config.link_address.sin_addr.s_addr);
+        EXPECT_EQ(forwarded_header->hops, 1);
+        return true;
+    });
+
+    from_client(&dhcpLayer, config);
+
+    EXPECT_EQ(dhcpLayer.getDhcpHeader()->gatewayIpAddress,
+              config.link_address.sin_addr.s_addr);
+    EXPECT_GT(dhcpLayer.getHeaderLen(), packet_len);
+}
 /* agent_relay_mode=forward: packet forwarded unchanged, Option 82 not modified. */
 TEST(DHCPRelayTest, from_client_relay_of_relay_forward) {
     relay_config config = make_relay_of_relay_config("forward");
