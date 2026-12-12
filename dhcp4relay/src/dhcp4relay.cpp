@@ -303,67 +303,35 @@ bool addr_is_primary(const std::string &ifname, const struct in_addr *addr) {
 /**
  * @code                        prepare_relay_interface_config(relay_config &interface_config);
  *
- * @brief                       prepare for specified relay interface config: server and link address
+ * @brief                       fill the VLAN's link address from its primary IPv4 address
  *
  * @param interface_config      pointer to relay config to be prepared
  *
  * @return                      none
+ *
+ * The source interface and its address are not read here; the config thread
+ * resolves them from CONFIG_DB.
  */
 void prepare_relay_interface_config(relay_config &interface_config) {
     struct ifaddrs *ifa, *ifa_tmp;
     sockaddr_in intf_addr = {};
     sockaddr_in net_mask = {};
-    sockaddr_in src_intf_sel = {};
-    bool intf_name_set = false;
-    bool source_intf_sel_opt = false;
 
     if (getifaddrs(&ifa) == -1) {
         SWSS_LOG_ERROR("[DHCPV4_RELAY] getifaddrs: Unable to get network interfaces, error: %s", strerror(errno));
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(m_config_mutex);
-        if (m_config.is_dualTor) {
-            /* If DualTor is enabled, we set source interface to "Loopback0"
-               and link_selection option will be enabled during encoding if is_dualTor is enabled */
-            interface_config.source_interface = "Loopback0";
-            SWSS_LOG_INFO("[DHCPV4_INFO][DualTor] %s: link_selection_opt is enabled and source interface is set to %s",
-                   interface_config.vlan.c_str(), interface_config.source_interface.c_str());
-        }
-    }
-
-    if (interface_config.source_interface.length() > 0) {
-        SWSS_LOG_INFO("[DHCPV4_INFO] source interface addr is set to %s",
-               interface_config.source_interface.c_str());
-    } else {
-        /* This flag is used to make sure source interface address is copied to config cache
-           if source interface selection is not set with interface we set this flag true
-           and we wont copy any source interface selection related information
-         */
-        source_intf_sel_opt = true;
-    }
-
     ifa_tmp = ifa;
     while (ifa_tmp) {
-        if (ifa_tmp->ifa_addr && ifa_tmp->ifa_addr->sa_family == AF_INET) {
+        if (ifa_tmp->ifa_addr && ifa_tmp->ifa_addr->sa_family == AF_INET &&
+            strcmp(ifa_tmp->ifa_name, interface_config.vlan.c_str()) == 0) {
             struct sockaddr_in *in = (struct sockaddr_in *)ifa_tmp->ifa_addr;
-            struct sockaddr_in *mask = (struct sockaddr_in *)ifa_tmp->ifa_netmask;
-            if (strcmp(ifa_tmp->ifa_name, interface_config.vlan.c_str()) == 0) {
-                if (addr_is_primary(interface_config.vlan, &in->sin_addr)) {
-                    intf_addr = *in;
-                    net_mask = *mask;
-                    intf_name_set = true;
-                }
+            if (addr_is_primary(interface_config.vlan, &in->sin_addr)) {
+                intf_addr = *in;
+                net_mask = *(struct sockaddr_in *)ifa_tmp->ifa_netmask;
+                break;
             }
-	    if ((!source_intf_sel_opt) &&
-                (strcmp(ifa_tmp->ifa_name, interface_config.source_interface.c_str()) == 0)) {
-                src_intf_sel = *in;
-                source_intf_sel_opt = true;
-            }
-        }
-        if (intf_name_set && source_intf_sel_opt) {
-            break;
         }
         ifa_tmp = ifa_tmp->ifa_next;
     }
@@ -371,7 +339,6 @@ void prepare_relay_interface_config(relay_config &interface_config) {
 
     interface_config.link_address = intf_addr;
     interface_config.link_address_netmask = net_mask;
-    interface_config.src_intf_sel_addr = src_intf_sel;
 }
 
 int prepare_vrf_sockets(relay_config &config) {
@@ -1611,6 +1578,22 @@ void delete_all_relay_configs(std::unordered_map<std::string, relay_config> *vla
 }
 
 /*
+ * Apply the source interface and address the config thread resolved from
+ * CONFIG_DB and STATE_DB. Logs when the VLAN starts using a new address.
+ */
+static void set_source_address(relay_config &config, const std::string &intf, const sockaddr_in &addr) {
+    bool changed = config.source_interface != intf ||
+                   config.src_intf_sel_addr.sin_addr.s_addr != addr.sin_addr.s_addr;
+    config.source_interface = intf;
+    config.src_intf_sel_addr = addr;
+    if (changed && addr.sin_addr.s_addr != INADDR_ANY) {
+        char addr_str[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &addr.sin_addr, addr_str, sizeof(addr_str));
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: source address %s (%s)", config.vlan.c_str(), addr_str, intf.c_str());
+    }
+}
+
+/*
  * Apply one CONFIG_DB-derived event to the vlans map. Used both from
  * config_event_callback during normal operation and from loop_relay's
  * predrain that consumes the initial DHCPV4_RELAY snapshot before
@@ -1640,9 +1623,7 @@ static void apply_config_event(const event_config &received_event,
                                    relay_msg->vlan.c_str());
                         }
                         /* Intially filling the vlan interface IP address. */
-                        if (relay_msg->source_interface.empty()) {
-                            prepare_relay_interface_config((*vlans)[relay_msg->vlan]);
-                        }
+                        prepare_relay_interface_config((*vlans)[relay_msg->vlan]);
                     }
                     /* Keep struct .vlan in sync with DB (repairs ghosts from INTERFACE_UPDATE ordering). */
                     (*vlans)[relay_msg->vlan].vlan = relay_msg->vlan;
@@ -1659,10 +1640,9 @@ static void apply_config_event(const event_config &received_event,
                             return;
                         }
                     }
-                    if ((*vlans)[relay_msg->vlan].source_interface != relay_msg->source_interface) {
-                        (*vlans)[relay_msg->vlan].source_interface = relay_msg->source_interface;
-                        prepare_relay_interface_config((*vlans)[relay_msg->vlan]);
-                    }
+                    /* The config thread resolves the source interface and its address. */
+                    set_source_address((*vlans)[relay_msg->vlan], relay_msg->source_interface,
+                                       relay_msg->src_intf_sel_addr);
 
                     (*vlans)[relay_msg->vlan].link_selection_opt = relay_msg->link_selection_opt;
                     (*vlans)[relay_msg->vlan].server_id_override_opt = relay_msg->server_id_override_opt;
@@ -1701,11 +1681,8 @@ static void apply_config_event(const event_config &received_event,
                     return;
                 }
                 SWSS_LOG_INFO("[DHCPV4_RELAY] Updating source interface for VLAN %s", relay_msg->vlan.c_str());
-                if (relay_msg->is_add) {
-                    vlans->at(relay_msg->vlan).src_intf_sel_addr = relay_msg->src_intf_sel_addr;
-                } else {
-                    memset(&vlans->at(relay_msg->vlan).src_intf_sel_addr, 0, sizeof(sockaddr_in));
-                }
+                set_source_address(vlans->at(relay_msg->vlan), relay_msg->source_interface,
+                                   relay_msg->is_add ? relay_msg->src_intf_sel_addr : sockaddr_in{});
                 delete relay_msg;
             }
         } else if (received_event.type == DHCPv4_RELAY_VLAN_MEMBER_UPDATE) {
@@ -1820,17 +1797,13 @@ static void apply_config_event(const event_config &received_event,
                 if (relay_msg->is_add) {
                     set_dual_tor_enabled(true);
                     refresh_mux_port_state();
-                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Adding link-selection and source-interface as Loopback0 for existing vlans");
+                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Enabled; the config thread resends each VLAN's source interface");
                 } else {
-                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Deleting/Restoring link-selection and source-interface configs for existing vlans");
+                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Disabled; restoring link-selection configs for existing vlans");
                     set_dual_tor_enabled(false);
                     mux_port_state.clear();
-                }
 
-                for (auto& vlan : *vlans) {
-                    if (relay_msg->is_add) {
-                            prepare_relay_interface_config(vlan.second);
-                    } else {
+                    for (auto& vlan : *vlans) {
                         std::shared_ptr<swss::Table> v4_relay_intf_tbl = std::make_shared<swss::Table>(config_db.get(), "DHCPV4_RELAY");
                         std::string value;
 
@@ -1844,17 +1817,6 @@ static void apply_config_event(const event_config &received_event,
                             // link_selection key not found in DB, clear the value
                             vlan.second.link_selection_opt.clear();
                         }
-
-                        v4_relay_intf_tbl->hget(vlan.second.vlan, SOURCE_INTERFACE_FIELD, value);
-                        // Check if "source_interface" is present
-                        if (value.length() > 0) {
-                            // Fetch the value of "source_interface" from the database
-                            vlan.second.source_interface = value;
-                        } else {
-                            // source_interface key not found in DB, clear the value
-                            vlan.second.source_interface.clear();
-                        }
-                        prepare_relay_interface_config(vlan.second);
                     }
                 }
                 delete relay_msg;

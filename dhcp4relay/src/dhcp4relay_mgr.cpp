@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <memory>
+#include <set>
 #include <sstream>
 constexpr auto DEFAULT_TIMEOUT_MSEC = 1000;
 
@@ -30,14 +31,14 @@ std::mutex m_config_mutex;
 void DHCPMgr::initialize_config_listener() {
     stop_db_updates();
     stop_thread = false;
-    config_listener_thread_ = std::thread(&DHCPMgr::handle_swss_notification, this);
+    config_listener_thread = std::thread(&DHCPMgr::handle_swss_notification, this);
 }
 
 /**
  * @brief Handles SWSS (Sonic Warehouse State Service) notifications for DHCPv4 relay manager.
  *
  * This method listens for configuration changes in various tables within the CONFIG_DB,
- * such as DHCPV4_RELAY, INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE,
+ * such as DHCPV4_RELAY, INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE, VLAN_INTERFACE,
  * VLAN_MEMBER, PORTCHANNEL_MEMBER, and DEVICE_METADATA.
  * It uses a select loop to wait for notifications from these tables and processes them accordingly.
  *
@@ -47,7 +48,7 @@ void DHCPMgr::initialize_config_listener() {
  *
  * Tables monitored:
  * - DHCPV4_RELAY: Triggers relay notification processing.
- * - INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE: Triggers interface notification processing.
+ * - INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE, VLAN_INTERFACE: Triggers interface notification processing.
  * - VLAN_MEMBER, PORTCHANNEL_MEMBER: Triggers client-interface membership processing.
  * - DEVICE_METADATA: Triggers device metadata notification processing.
  *
@@ -60,6 +61,7 @@ void DHCPMgr::handle_swss_notification() {
     swss::SubscriberStateTable config_db_interface_table(config_db_ptr.get(), "INTERFACE");
     swss::SubscriberStateTable config_db_loopback_table(config_db_ptr.get(), "LOOPBACK_INTERFACE");
     swss::SubscriberStateTable config_db_portchannel_table(config_db_ptr.get(), "PORTCHANNEL_INTERFACE");
+    swss::SubscriberStateTable config_db_vlan_interface_table(config_db_ptr.get(), "VLAN_INTERFACE");
     swss::SubscriberStateTable config_db_device_metadata_table(config_db_ptr.get(), "DEVICE_METADATA");
     swss::SubscriberStateTable config_db_vlan_member_table(config_db_ptr.get(), "VLAN_MEMBER");
     swss::SubscriberStateTable config_db_portchannel_member_table(config_db_ptr.get(), "PORTCHANNEL_MEMBER");
@@ -79,6 +81,7 @@ void DHCPMgr::handle_swss_notification() {
     swss_select.addSelectable(&config_db_interface_table);
     swss_select.addSelectable(&config_db_loopback_table);
     swss_select.addSelectable(&config_db_portchannel_table);
+    swss_select.addSelectable(&config_db_vlan_interface_table);
     swss_select.addSelectable(&config_db_device_metadata_table);
     swss_select.addSelectable(&config_db_vlan_member_table);
     swss_select.addSelectable(&config_db_portchannel_member_table);
@@ -105,8 +108,10 @@ void DHCPMgr::handle_swss_notification() {
      * config_pipe, then a DHCPv4_RELAY_SYNC_BARRIER as the last event. pops()
      * returns synchronously because SubscriberStateTable cached the existing
      * keys at construction time. Metadata goes first so DualToR is known
-     * before mux filtering is applied. The main thread predrains the
-     * snapshots before arming pkt_in_callback.
+     * before mux filtering is applied. Interface addresses and their STATE_DB
+     * programming state are loaded before DHCPV4_RELAY so each relay config
+     * carries its source interface address.
+     * The main thread predrains the snapshots before arming pkt_in_callback.
      */
     {
         std::deque<swss::KeyOpFieldsValuesTuple> initial_entries;
@@ -116,6 +121,18 @@ void DHCPMgr::handle_swss_notification() {
         initial_entries.clear();
         state_db_mux_cable_table.pops(initial_entries);
         process_mux_cable_notification(initial_entries);
+
+        for (auto *intf_table : {&config_db_interface_table, &config_db_loopback_table,
+                                 &config_db_portchannel_table, &config_db_vlan_interface_table}) {
+            initial_entries.clear();
+            intf_table->pops(initial_entries);
+            process_interface_notification(initial_entries);
+        }
+
+        initial_entries.clear();
+        state_db_interface_table.pops(initial_entries);
+        process_interface_state_notification(initial_entries);
+        process_vlan_interface_notification(initial_entries);
 
         initial_entries.clear();
         config_db_relaymgr_table_ptr->pops(initial_entries);
@@ -162,20 +179,19 @@ void DHCPMgr::handle_swss_notification() {
                 process_relay_notification(entries);
             }
         } else if (selectable == static_cast<swss::Selectable *>(&config_db_interface_table)) {
+            /* Interface addresses are tracked in both modes so they are
+               current whenever a relay config needs one. */
             config_db_interface_table.pops(entries);
-            if (!feature_dhcp_server_enabled) {
-                process_interface_notification(entries);
-            }
+            process_interface_notification(entries);
         } else if (selectable == static_cast<swss::Selectable *>(&config_db_loopback_table)) {
             config_db_loopback_table.pops(entries);
-            if (!feature_dhcp_server_enabled) {
-                process_interface_notification(entries);
-            }
+            process_interface_notification(entries);
         } else if (selectable == static_cast<swss::Selectable *>(&config_db_portchannel_table)) {
             config_db_portchannel_table.pops(entries);
-            if (!feature_dhcp_server_enabled) {
-                process_interface_notification(entries);
-            }
+            process_interface_notification(entries);
+        } else if (selectable == static_cast<swss::Selectable *>(&config_db_vlan_interface_table)) {
+            config_db_vlan_interface_table.pops(entries);
+            process_interface_notification(entries);
         } else if (config_db_dhcp_server_ipv4_ptr && selectable == config_db_dhcp_server_ipv4_ptr.get()) {
             config_db_dhcp_server_ipv4_ptr->pops(entries);
             if (feature_dhcp_server_enabled) {
@@ -199,6 +215,7 @@ void DHCPMgr::handle_swss_notification() {
             process_portchannel_member_notification(entries);
         } else if (selectable == static_cast<swss::Selectable *>(&state_db_interface_table)) {
             state_db_interface_table.pops(entries);
+            process_interface_state_notification(entries);
             process_vlan_interface_notification(entries);
         } else if (selectable == static_cast<swss::Selectable *>(&config_db_feature_table)) {
             config_db_feature_table.pops(entries);
@@ -352,7 +369,7 @@ void DHCPMgr::process_device_metadata_notification(std::deque<swss::KeyOpFieldsV
         }
 
         /* Publish the DualToR update only after m_config is committed, so the
-         * main thread's prepare_relay_interface_config() observes the fresh
+         * main thread and the source interface resend below observe the fresh
          * is_dualTor instead of a stale value. Publishing once here (rather than
          * per field inside the loop) also avoids duplicate events. */
         if (send_dualTor_event) {
@@ -373,78 +390,225 @@ void DHCPMgr::process_device_metadata_notification(std::deque<swss::KeyOpFieldsV
                 SWSS_LOG_ERROR("[DHCPV4_RELAY] Failed to write to config update pipe: %s", strerror(errno));
                 delete relay_msg;
             }
+
+            /* DualToR decides every VLAN's source interface; resend them after the mode change. */
+            for (auto &vlan : vlans_copy) {
+                send_source_interface_update(vlan.first, vlan.second.source_interface);
+            }
         }
     }
 }
 
 /**
- * @brief Processes interface notifications and updates DHCP relay configuration accordingly.
+ * @brief Return the interface whose address becomes giaddr for a VLAN's relayed requests.
  *
- * This method iterates over a deque of interface notification entries, each containing
- * a key, operation, and associated values. For each entry, it parses the interface name
- * and IP address, checks if the interface is configured as a DHCP relay source interface,
- * and prepares a relay configuration update event. Depending on the operation ("SET" or "DEL"),
- * it sets up the relay configuration to add or remove the interface. The configuration update
- * event is then written to a pipe for further processing.
+ * DualToR always uses Loopback0, regardless of the configured source_interface.
  *
- * Memory allocation failures and invalid IP addresses are logged as errors.
+ * @param configured The DHCPV4_RELAY source_interface value, empty when unset.
+ */
+std::string DHCPMgr::effective_source_interface(const std::string &configured) {
+    std::lock_guard<std::mutex> lk(m_config_mutex);
+    return m_config.is_dualTor ? "Loopback0" : configured;
+}
+
+/**
+ * @brief Split a "<interface>|<IPv4 address>/<length>" key.
+ *
+ * @return false for keys without an address and for IPv6 addresses.
+ */
+static bool parse_intf_ipv4_key(const std::string &key, std::string &intf, std::string &prefix) {
+    size_t found = key.find('|');
+    if (found == std::string::npos) {
+        return false;
+    }
+    intf = key.substr(0, found);
+    prefix = key.substr(found + 1);
+    in_addr parsed_ip;
+    return inet_pton(AF_INET, prefix.substr(0, prefix.find('/')).c_str(), &parsed_ip) == 1;
+}
+
+/**
+ * @brief Look up the address a VLAN uses for its source interface.
+ *
+ * CONFIG_DB selects the address: a single IPv4 address is used directly; with
+ * several, exactly one must lack the "secondary" marker. The selected address
+ * is used only once STATE_DB reports it programmed.
+ *
+ * @param vlan VLAN name, for logging.
+ * @param intf Source interface.
+ * @param addr Filled with the address when one is usable, otherwise zeroed.
+ */
+void DHCPMgr::get_source_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr) {
+    addr = {};
+    auto it = intf_ipv4_map.find(intf);
+    if (it == intf_ipv4_map.end()) {
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: source interface %s has no IPv4 address configured",
+                        vlan.c_str(), intf.c_str());
+        return;
+    }
+
+    std::string selected;
+    std::string all_prefixes;
+    size_t primary_count = 0;
+    for (const auto &prefix : it->second) {
+        all_prefixes += (all_prefixes.empty() ? "" : ", ") + prefix.first;
+        if (it->second.size() == 1 || !prefix.second) {
+            selected = prefix.first;
+            primary_count++;
+        }
+    }
+    if (primary_count != 1) {
+        SWSS_LOG_ERROR("[DHCPV4_RELAY] %s: %s has %s and no single primary; no source address",
+                       vlan.c_str(), intf.c_str(), all_prefixes.c_str());
+        return;
+    }
+
+    if (!intf_ipv4_ready_set.count(intf + "|" + selected)) {
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: %s %s is configured; waiting for STATE_DB to report it programmed",
+                        vlan.c_str(), intf.c_str(), selected.c_str());
+        return;
+    }
+
+    inet_pton(AF_INET, selected.substr(0, selected.find('/')).c_str(), &addr.sin_addr);
+    addr.sin_family = AF_INET;
+}
+
+/**
+ * @brief Set a relay config's effective source interface and its address.
+ *
+ * @param config On entry, vlan is set and source_interface holds the DHCPV4_RELAY value.
+ */
+void DHCPMgr::resolve_source_interface(relay_config &config) {
+    config.source_interface = effective_source_interface(config.source_interface);
+    config.src_intf_sel_addr = {};
+    if (!config.source_interface.empty()) {
+        get_source_interface_addr(config.vlan, config.source_interface, config.src_intf_sel_addr);
+    }
+}
+
+/**
+ * @brief Send a VLAN's current source interface and address to the main thread.
+ *
+ * @param vlan       VLAN name.
+ * @param configured The DHCPV4_RELAY source_interface value, empty when unset.
+ */
+void DHCPMgr::send_source_interface_update(const std::string &vlan, const std::string &configured) {
+    relay_config *relay_msg = nullptr;
+    try {
+        relay_msg = new relay_config();
+    } catch (const std::bad_alloc &e) {
+        SWSS_LOG_ERROR("[DHCPV4_RELAY] Memory allocation failed: %s", e.what());
+        return;
+    }
+
+    relay_msg->vlan = vlan;
+    relay_msg->source_interface = configured;
+    resolve_source_interface(*relay_msg);
+    relay_msg->is_add = relay_msg->src_intf_sel_addr.sin_family == AF_INET;
+
+    event_config event;
+    event.type = DHCPv4_RELAY_INTERFACE_UPDATE;
+    event.msg = static_cast<void *>(relay_msg);
+    if (write(config_pipe[1], &event, sizeof(event)) == -1) {
+        SWSS_LOG_ERROR("[DHCPV4_RELAY] Failed to write to config update pipe: %s", strerror(errno));
+        delete relay_msg;
+    }
+}
+
+/**
+ * @brief Send a fresh source address to every relayed VLAN whose source interface is in intfs.
+ */
+void DHCPMgr::send_source_interface_updates(const std::set<std::string> &intfs) {
+    for (auto &vlan : vlans_copy) {
+        if (intfs.count(effective_source_interface(vlan.second.source_interface))) {
+            send_source_interface_update(vlan.first, vlan.second.source_interface);
+        }
+    }
+}
+
+/**
+ * @brief Processes interface address notifications from CONFIG_DB.
+ *
+ * Records each IPv4 prefix of INTERFACE, LOOPBACK_INTERFACE, PORTCHANNEL_INTERFACE
+ * and VLAN_INTERFACE, with its "secondary" marker. After the batch, every relayed
+ * VLAN whose source interface changed address is sent its source address again.
+ * IPv6 addresses and keys without an address are ignored.
  *
  * @param entries A deque of KeyOpFieldsValuesTuple objects representing interface notifications.
  */
 void DHCPMgr::process_interface_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries) {
+    std::set<std::string> changed_intfs;
+
     for (auto &entry : entries) {
-        std::string key = kfvKey(entry);
-        std::string operation = kfvOp(entry);
-
-        size_t found = key.find("|");
-
         std::string intf_name;
-        std::string ip_with_mask;
-        std::string ip;
-        if (found != std::string::npos) {
-            intf_name = key.substr(0, found);
-            ip_with_mask = key.substr(found + 1);
-            ip = ip_with_mask.substr(0, ip_with_mask.find('/'));
-        } else {
+        std::string prefix;
+        if (!parse_intf_ipv4_key(kfvKey(entry), intf_name, prefix)) {
             continue;
         }
 
-        // Check the source interface is configured in dhcp relay config.
-        for (auto &vlan : vlans_copy) {
-            if (vlan.second.source_interface == intf_name) {
-                relay_config *relay_msg = nullptr;
-                try {
-                    relay_msg = new relay_config();
-                } catch (const std::bad_alloc &e) {
-                    SWSS_LOG_ERROR("[DHCPV4_RELAY] Memory allocation failed: %s", e.what());
-                    return;
+        std::string operation = kfvOp(entry);
+        if (operation == "SET") {
+            bool secondary = false;
+            for (auto &field : kfvFieldsValues(entry)) {
+                if (fvField(field) == "secondary") {
+                    secondary = fvValue(field) == "true";
                 }
-
-                relay_msg->vlan = vlan.second.vlan;
-                if (operation == "SET") {
-                    relay_msg->is_add = true;
-                    if (inet_pton(AF_INET, ip.c_str(), &relay_msg->src_intf_sel_addr.sin_addr) != 1) {
-                        SWSS_LOG_ERROR("[DHCPV4_RELAY] Invalid IP address");
-                        delete relay_msg;
-                        return;
-                    }
-
-                    relay_msg->src_intf_sel_addr.sin_family = AF_INET;
-                } else if (operation == "DEL") {
-                    relay_msg->is_add = false;
+            }
+            intf_ipv4_map[intf_name][prefix] = secondary;
+        } else if (operation == "DEL") {
+            auto intf = intf_ipv4_map.find(intf_name);
+            if (intf != intf_ipv4_map.end()) {
+                intf->second.erase(prefix);
+                if (intf->second.empty()) {
+                    intf_ipv4_map.erase(intf);
                 }
+            }
+        } else {
+            continue;
+        }
+        changed_intfs.insert(intf_name);
+    }
 
-                event_config event;
-                event.type = DHCPv4_RELAY_INTERFACE_UPDATE;
-                event.msg = static_cast<void *>(relay_msg);
-                // Write the pointer address to the pipe
-                if (write(config_pipe[1], &event, sizeof(event)) == -1) {
-                    SWSS_LOG_ERROR("[DHCPV4_RELAY] Failed to write to config update pipe: %s", strerror(errno));
-                    delete relay_msg;
+    send_source_interface_updates(changed_intfs);
+}
+
+/**
+ * @brief Processes STATE_DB INTERFACE_TABLE address notifications.
+ *
+ * intfmgrd sets "<interface>|<prefix>" with state "ok" after programming the
+ * address in the kernel, and deletes it after removing the address. Records the
+ * programmed IPv4 prefixes; after the batch, every relayed VLAN whose source
+ * interface is affected is sent its source address again.
+ *
+ * @param entries A deque of KeyOpFieldsValuesTuple objects representing STATE_DB INTERFACE_TABLE notifications.
+ */
+void DHCPMgr::process_interface_state_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries) {
+    std::set<std::string> changed_intfs;
+
+    for (auto &entry : entries) {
+        std::string intf_name;
+        std::string prefix;
+        if (!parse_intf_ipv4_key(kfvKey(entry), intf_name, prefix)) {
+            continue;
+        }
+
+        bool programmed = false;
+        if (kfvOp(entry) == "SET") {
+            for (auto &field : kfvFieldsValues(entry)) {
+                if (fvField(field) == STATE_FIELD) {
+                    programmed = fvValue(field) == "ok";
                 }
             }
         }
+        if (programmed) {
+            intf_ipv4_ready_set.insert(kfvKey(entry));
+        } else {
+            intf_ipv4_ready_set.erase(kfvKey(entry));
+        }
+        changed_intfs.insert(intf_name);
     }
+
+    send_source_interface_updates(changed_intfs);
 }
 
 /**
@@ -520,6 +684,8 @@ void DHCPMgr::process_relay_notification(std::deque<swss::KeyOpFieldsValuesTuple
 
             // Update the vlan cache entry
             vlans_copy[relay_msg->vlan] = *relay_msg;
+            /* The cache keeps the configured source_interface; the message carries the resolved one. */
+            resolve_source_interface(*relay_msg);
         } else if (operation == "DEL") {
             SWSS_LOG_INFO("[DHCPV4_RELAY] Received DELETE operation for VLAN %s", vlan.c_str());
             relay_msg->is_add = false;
@@ -936,6 +1102,7 @@ void DHCPMgr::process_dhcp_server_ipv4_notification(std::deque<swss::KeyOpFields
 	// Update the vlan cache entry
 	if (relay_msg->is_add) {
 	    vlans_copy[relay_msg->vlan] = *relay_msg;
+	    resolve_source_interface(*relay_msg);
 	} else {
             vlans_copy.erase(relay_msg->vlan);
 	}
@@ -992,6 +1159,7 @@ void DHCPMgr::process_vlan_notification(std::deque<swss::KeyOpFieldsValuesTuple>
 	if (operation == "SET") {
            *relay_msg = vlans_copy[relay_msg->vlan];
            relay_msg->is_add = true;
+           resolve_source_interface(*relay_msg);
 	} else {
            relay_msg->is_add = false;
         }
@@ -1059,7 +1227,7 @@ void DHCPMgr::process_port_notification(std::deque<swss::KeyOpFieldsValuesTuple>
  * the row key ("<tunnel>|<mapname>") and the row's "vlan" field ("Vlan<id>").
  *
  * On DEL, SubscriberStateTable delivers no field values (the row is already
- * gone from CONFIG_DB), so vxlan_tunnel_map_netdev_cache_ holds the netdev
+ * gone from CONFIG_DB), so vxlan_tunnel_map_netdev_cache holds the netdev
  * name from the prior SET to allow eviction.
  */
 void DHCPMgr::process_vxlan_tunnel_map_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries) {
@@ -1100,14 +1268,14 @@ void DHCPMgr::process_vxlan_tunnel_map_notification(std::deque<swss::KeyOpFields
                 continue;
             }
             netdev_name = tunnel_name + "-" + vlan_id;
-            vxlan_tunnel_map_netdev_cache_[key] = netdev_name;
+            vxlan_tunnel_map_netdev_cache[key] = netdev_name;
         } else {
-            auto it = vxlan_tunnel_map_netdev_cache_.find(key);
-            if (it == vxlan_tunnel_map_netdev_cache_.end()) {
+            auto it = vxlan_tunnel_map_netdev_cache.find(key);
+            if (it == vxlan_tunnel_map_netdev_cache.end()) {
                 continue;
             }
             netdev_name = it->second;
-            vxlan_tunnel_map_netdev_cache_.erase(it);
+            vxlan_tunnel_map_netdev_cache.erase(it);
         }
 
         vxlan_tunnel_config *msg = nullptr;
@@ -1142,8 +1310,8 @@ void DHCPMgr::process_vxlan_tunnel_map_notification(std::deque<swss::KeyOpFields
 
 void DHCPMgr::stop_db_updates() {
     stop_thread = true;
-    if (config_listener_thread_.joinable()) {
-        config_listener_thread_.join();
+    if (config_listener_thread.joinable()) {
+        config_listener_thread.join();
     }
 }
 
