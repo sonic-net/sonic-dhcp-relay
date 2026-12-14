@@ -35,10 +35,10 @@ class DHCPMgr {
     std::unordered_set<std::string> intf_ipv4_ready_set;
 
     std::string effective_source_interface(const std::string &configured);
-    void get_source_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr);
-    void resolve_source_interface(relay_config &config);
-    void send_source_interface_update(const std::string &vlan, const std::string &configured);
-    void send_source_interface_updates(const std::set<std::string> &intfs);
+    void get_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr);
+    void resolve_addresses(relay_config &config);
+    void send_address_update(const relay_config &configured);
+    void send_address_updates(const std::set<std::string> &changed_intf_set);
 
    public:
     DHCPMgr() : stop_thread(false) {}

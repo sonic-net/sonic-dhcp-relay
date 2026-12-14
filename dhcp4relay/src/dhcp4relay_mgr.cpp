@@ -393,7 +393,7 @@ void DHCPMgr::process_device_metadata_notification(std::deque<swss::KeyOpFieldsV
 
             /* DualToR decides every VLAN's source interface; resend them after the mode change. */
             for (auto &vlan : vlans_copy) {
-                send_source_interface_update(vlan.first, vlan.second.source_interface);
+                send_address_update(vlan.second);
             }
         }
     }
@@ -428,21 +428,21 @@ static bool parse_intf_ipv4_key(const std::string &key, std::string &intf, std::
 }
 
 /**
- * @brief Look up the address a VLAN uses for its source interface.
+ * @brief Look up the IPv4 address a VLAN uses on an interface.
  *
  * CONFIG_DB selects the address: a single IPv4 address is used directly; with
  * several, exactly one must lack the "secondary" marker. The selected address
  * is used only once STATE_DB reports it programmed.
  *
  * @param vlan VLAN name, for logging.
- * @param intf Source interface.
+ * @param intf Interface whose address is looked up.
  * @param addr Filled with the address when one is usable, otherwise zeroed.
  */
-void DHCPMgr::get_source_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr) {
+void DHCPMgr::get_interface_addr(const std::string &vlan, const std::string &intf, sockaddr_in &addr) {
     addr = {};
     auto it = intf_ipv4_map.find(intf);
     if (it == intf_ipv4_map.end()) {
-        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: source interface %s has no IPv4 address configured",
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] %s: %s has no IPv4 address configured",
                         vlan.c_str(), intf.c_str());
         return;
     }
@@ -458,7 +458,7 @@ void DHCPMgr::get_source_interface_addr(const std::string &vlan, const std::stri
         }
     }
     if (primary_count != 1) {
-        SWSS_LOG_ERROR("[DHCPV4_RELAY] %s: %s has %s and no single primary; no source address",
+        SWSS_LOG_ERROR("[DHCPV4_RELAY] %s: %s has %s and no single primary; no address is used",
                        vlan.c_str(), intf.c_str(), all_prefixes.c_str());
         return;
     }
@@ -474,25 +474,24 @@ void DHCPMgr::get_source_interface_addr(const std::string &vlan, const std::stri
 }
 
 /**
- * @brief Set a relay config's effective source interface and its address.
+ * @brief Set a relay config's effective source interface and the addresses it uses.
  *
  * @param config On entry, vlan is set and source_interface holds the DHCPV4_RELAY value.
  */
-void DHCPMgr::resolve_source_interface(relay_config &config) {
+void DHCPMgr::resolve_addresses(relay_config &config) {
     config.source_interface = effective_source_interface(config.source_interface);
     config.src_intf_sel_addr = {};
     if (!config.source_interface.empty()) {
-        get_source_interface_addr(config.vlan, config.source_interface, config.src_intf_sel_addr);
+        get_interface_addr(config.vlan, config.source_interface, config.src_intf_sel_addr);
     }
 }
 
 /**
- * @brief Send a VLAN's current source interface and address to the main thread.
+ * @brief Send a relayed VLAN's current addresses to the main thread.
  *
- * @param vlan       VLAN name.
- * @param configured The DHCPV4_RELAY source_interface value, empty when unset.
+ * @param configured The VLAN's cached relay config, with the DHCPV4_RELAY source_interface.
  */
-void DHCPMgr::send_source_interface_update(const std::string &vlan, const std::string &configured) {
+void DHCPMgr::send_address_update(const relay_config &configured) {
     relay_config *relay_msg = nullptr;
     try {
         relay_msg = new relay_config();
@@ -501,9 +500,9 @@ void DHCPMgr::send_source_interface_update(const std::string &vlan, const std::s
         return;
     }
 
-    relay_msg->vlan = vlan;
-    relay_msg->source_interface = configured;
-    resolve_source_interface(*relay_msg);
+    relay_msg->vlan = configured.vlan;
+    relay_msg->source_interface = configured.source_interface;
+    resolve_addresses(*relay_msg);
     relay_msg->is_add = relay_msg->src_intf_sel_addr.sin_family == AF_INET;
 
     event_config event;
@@ -516,12 +515,12 @@ void DHCPMgr::send_source_interface_update(const std::string &vlan, const std::s
 }
 
 /**
- * @brief Send a fresh source address to every relayed VLAN whose source interface is in intfs.
+ * @brief Send fresh addresses to every relayed VLAN that uses an interface in changed_intf_set.
  */
-void DHCPMgr::send_source_interface_updates(const std::set<std::string> &intfs) {
+void DHCPMgr::send_address_updates(const std::set<std::string> &changed_intf_set) {
     for (auto &vlan : vlans_copy) {
-        if (intfs.count(effective_source_interface(vlan.second.source_interface))) {
-            send_source_interface_update(vlan.first, vlan.second.source_interface);
+        if (changed_intf_set.count(effective_source_interface(vlan.second.source_interface))) {
+            send_address_update(vlan.second);
         }
     }
 }
@@ -537,7 +536,7 @@ void DHCPMgr::send_source_interface_updates(const std::set<std::string> &intfs) 
  * @param entries A deque of KeyOpFieldsValuesTuple objects representing interface notifications.
  */
 void DHCPMgr::process_interface_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries) {
-    std::set<std::string> changed_intfs;
+    std::set<std::string> changed_intf_set;
 
     for (auto &entry : entries) {
         std::string intf_name;
@@ -566,10 +565,10 @@ void DHCPMgr::process_interface_notification(std::deque<swss::KeyOpFieldsValuesT
         } else {
             continue;
         }
-        changed_intfs.insert(intf_name);
+        changed_intf_set.insert(intf_name);
     }
 
-    send_source_interface_updates(changed_intfs);
+    send_address_updates(changed_intf_set);
 }
 
 /**
@@ -583,7 +582,7 @@ void DHCPMgr::process_interface_notification(std::deque<swss::KeyOpFieldsValuesT
  * @param entries A deque of KeyOpFieldsValuesTuple objects representing STATE_DB INTERFACE_TABLE notifications.
  */
 void DHCPMgr::process_interface_state_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries) {
-    std::set<std::string> changed_intfs;
+    std::set<std::string> changed_intf_set;
 
     for (auto &entry : entries) {
         std::string intf_name;
@@ -605,10 +604,10 @@ void DHCPMgr::process_interface_state_notification(std::deque<swss::KeyOpFieldsV
         } else {
             intf_ipv4_ready_set.erase(kfvKey(entry));
         }
-        changed_intfs.insert(intf_name);
+        changed_intf_set.insert(intf_name);
     }
 
-    send_source_interface_updates(changed_intfs);
+    send_address_updates(changed_intf_set);
 }
 
 /**
@@ -685,7 +684,7 @@ void DHCPMgr::process_relay_notification(std::deque<swss::KeyOpFieldsValuesTuple
             // Update the vlan cache entry
             vlans_copy[relay_msg->vlan] = *relay_msg;
             /* The cache keeps the configured source_interface; the message carries the resolved one. */
-            resolve_source_interface(*relay_msg);
+            resolve_addresses(*relay_msg);
         } else if (operation == "DEL") {
             SWSS_LOG_INFO("[DHCPV4_RELAY] Received DELETE operation for VLAN %s", vlan.c_str());
             relay_msg->is_add = false;
@@ -1102,7 +1101,7 @@ void DHCPMgr::process_dhcp_server_ipv4_notification(std::deque<swss::KeyOpFields
 	// Update the vlan cache entry
 	if (relay_msg->is_add) {
 	    vlans_copy[relay_msg->vlan] = *relay_msg;
-	    resolve_source_interface(*relay_msg);
+	    resolve_addresses(*relay_msg);
 	} else {
             vlans_copy.erase(relay_msg->vlan);
 	}
@@ -1159,7 +1158,7 @@ void DHCPMgr::process_vlan_notification(std::deque<swss::KeyOpFieldsValuesTuple>
 	if (operation == "SET") {
            *relay_msg = vlans_copy[relay_msg->vlan];
            relay_msg->is_add = true;
-           resolve_source_interface(*relay_msg);
+           resolve_addresses(*relay_msg);
 	} else {
            relay_msg->is_add = false;
         }

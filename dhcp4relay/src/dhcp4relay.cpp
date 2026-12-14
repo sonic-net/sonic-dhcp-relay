@@ -517,6 +517,15 @@ static bool is_vss_required(const relay_config &config, const std::string &clien
             (config.vrf != client_vrf));
 }
 
+/*
+ * Whether option 82 carries the link-selection sub-option. A source-interface
+ * giaddr (always Loopback0 on DualToR) identifies the relay's return address,
+ * not necessarily the client subnet, so the receiving VLAN is identified separately.
+ */
+static bool uses_link_selection(const relay_config &config) {
+    return !config.source_interface.empty() || config.link_selection_opt == "enable";
+}
+
 /* Return whether the local relay agent information option was added. */
 bool encode_relay_option82(pcpp::DhcpLayer *dhcp_pkt, relay_config *config) {
     uint8_t buf[DHCP_OPTION_VALUE_MAX_LEN] = {0};
@@ -586,10 +595,7 @@ bool encode_relay_option82(pcpp::DhcpLayer *dhcp_pkt, relay_config *config) {
     buf_offset += offset;
 
     /* | 5 | 4 | ipv4 | */
-    /* A source-interface giaddr identifies the relay's return address, not necessarily
-       the client subnet. Always identify the receiving VLAN separately in that case. */
-    if (snap.is_dualTor || !config->source_interface.empty() ||
-        config->link_selection_opt == "enable") {
+    if (uses_link_selection(*config)) {
         /* RFC 3527 specifies an address contained in the client subnet; match ISC's VLAN address. */
         uint32_t link_sel_ip = config->link_address.sin_addr.s_addr;
         offset = encode_tlv((buf + buf_offset), OPTION82_SUBOPT_LINK_SELECTION, sizeof(uint32_t),
@@ -1798,25 +1804,9 @@ static void apply_config_event(const event_config &received_event,
                     refresh_mux_port_state();
                     SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Enabled; the config thread resends each VLAN's source interface");
                 } else {
-                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Disabled; restoring link-selection configs for existing vlans");
+                    SWSS_LOG_INFO("[DHCPV4_RELAY][DualTor] Disabled; the config thread resends each VLAN's source interface");
                     set_dual_tor_enabled(false);
                     mux_port_state.clear();
-
-                    for (auto& vlan : *vlans) {
-                        std::shared_ptr<swss::Table> v4_relay_intf_tbl = std::make_shared<swss::Table>(config_db.get(), "DHCPV4_RELAY");
-                        std::string value;
-
-                        // Check for the presence of specific keys
-                        v4_relay_intf_tbl->hget(vlan.second.vlan, LINK_SELECTION_FIELD, value);
-                        // Check if "link_selection" is present
-                        if (value.length() > 0) {
-                            // Fetch the value of "link_selection" from the database
-                            vlan.second.link_selection_opt = value;
-                        } else {
-                            // link_selection key not found in DB, clear the value
-                            vlan.second.link_selection_opt.clear();
-                        }
-                    }
                 }
                 delete relay_msg;
             }
