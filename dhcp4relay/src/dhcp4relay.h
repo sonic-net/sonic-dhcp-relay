@@ -14,6 +14,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "dbconnector.h"
@@ -32,7 +33,9 @@ class DhcpLayer;
 #define DHCPv4_OPTION_LIMIT 255
 #define RAWSOCKET_RECV_SIZE 1048576
 #define CLIENT_IF_PREFIX "Ethernet"
-#define VRF_NAME_FIELD "vrf_name"  // typo "vrf" caused VRF-update miss; field is "vrf_name"
+#define CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD "vrf_name"    // CONFIG_DB VLAN_INTERFACE
+#define CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD "vnet_name"  // CONFIG_DB VLAN_INTERFACE
+#define STATE_DB_INTF_VRF_FIELD "vrf"                    // STATE_DB INTERFACE_TABLE
 #define SERVER_VRF_FIELD "server_vrf"
 #define SOURCE_INTERFACE_FIELD "source_interface"
 #define LINK_SELECTION_FIELD "link_selection"
@@ -161,7 +164,8 @@ typedef enum {
      * initial DHCPV4_RELAY snapshot. Reusable for Redis-reconnect
      * resync, atomic config replace, etc.
      */
-    DHCPv4_RELAY_SYNC_BARRIER
+    DHCPv4_RELAY_SYNC_BARRIER,
+    DHCPv4_RELAY_VXLAN_TUNNEL_UPDATE
 } event_type;
 
 struct event_config {
@@ -198,6 +202,11 @@ struct mux_state_config {
     bool is_add;
 };
 
+/* Add/remove a VxLAN kernel netdev in vxlan_netdev_set. */
+struct vxlan_tunnel_config {
+    std::string netdev_name;
+    bool is_add;
+};
 struct metadata_config {
     std::string host_mac_addr;
     std::string hostname = "sonic";
@@ -334,6 +343,18 @@ void shutdown_relay();
  * @return              none
  */
 void update_vlan_mapping(std::string vlan, bool is_add);
+
+/**
+ * @code                get_vlan_vrf_from_config_db(db, vlan);
+ *
+ * @brief               get the VRF configured for a VLAN in CONFIG_DB VLAN_INTERFACE
+ *
+ * @param db            CONFIG_DB connector
+ * @param vlan          vlan name string
+ *
+ * @return              vrf_name, else vnet_name, else "default"
+ */
+std::string get_vlan_vrf_from_config_db(swss::DBConnector *db, const std::string &vlan);
 
 /**
  * @code                get_vlan_from_interface(const std::string &interface);

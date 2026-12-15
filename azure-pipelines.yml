@@ -7,6 +7,9 @@ trigger:
   branches:
     include:
       - "*"
+    exclude:
+      - gh-readonly-queue/master/*
+      - renovate/*
 
 variables:
   - name: BUILD_BRANCH

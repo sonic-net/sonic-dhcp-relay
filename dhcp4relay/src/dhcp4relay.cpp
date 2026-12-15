@@ -69,6 +69,8 @@ std::unordered_map<std::string, std::string> vlan_map;
 
 /* physical interface to PortChannel mapping */
 std::unordered_map<std::string, std::string> portchannel_map;
+/* Vxlan kernel netdev names mirrored from CONFIG_DB VXLAN_TUNNEL_MAP. */
+std::unordered_set<std::string> vxlan_netdev_set;
 
 /* VRF sock map is created to avoid multiple sockets for same VRF
    We can expect multiple servers on same VRF, we no need to open VRF sockets
@@ -148,6 +150,15 @@ void refresh_mux_port_state() {
     }
 
     mux_port_state.swap(refreshed_state);
+}
+
+/**
+ * @brief Return true iff @p interface_name is a known VxLAN tunnel kernel netdev.
+ *
+ * vxlan_netdev_set is populated by DHCPMgr from CONFIG_DB VXLAN_TUNNEL_MAP.
+ */
+bool is_vxlan_interface(const std::string &interface_name) {
+    return vxlan_netdev_set.count(interface_name) > 0;
 }
 
 /**
@@ -1210,16 +1221,17 @@ void update_vlan_mapping(std::string vlan, bool is_add) {
         update_portchannel_members(interface, true);
     }
 
-    /* get VRF attached to the vlan from VLAN_INTERFACE table */
-    std::string value;
-    std::shared_ptr<swss::Table> vlan_intf_tbl = std::make_shared<swss::Table>(config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
-    vlan_intf_tbl->hget(vlan, VRF_NAME_FIELD, value);
-    if (value.size() <= 0) {
-        /* use default instance as vrf */
-        vlan_vrf_map[vlan] = "default";
-    } else {
-        vlan_vrf_map[vlan] = value;
+    vlan_vrf_map[vlan] = get_vlan_vrf_from_config_db(config_db.get(), vlan);
+}
+
+std::string get_vlan_vrf_from_config_db(swss::DBConnector *db, const std::string &vlan) {
+    swss::Table vlan_intf_tbl(db, CFG_VLAN_INTF_TABLE_NAME);
+    std::string vrf;
+    vlan_intf_tbl.hget(vlan, CONFIG_DB_VLAN_INTF_VRF_NAME_FIELD, vrf);
+    if (vrf.empty()) {
+        vlan_intf_tbl.hget(vlan, CONFIG_DB_VLAN_INTF_VNET_NAME_FIELD, vrf);
     }
+    return vrf.empty() ? "default" : vrf;
 }
 
 std::string get_vlan_from_interface(const std::string &interface) {
@@ -1342,8 +1354,11 @@ void pkt_in_callback(evutil_socket_t fd, short event, void *arg) {
         std::string intf(interface_name);
         auto itr = std::find(interface_list.begin(), interface_list.end(), intf);
         /* To avoid duplicate packets, we are only processing packets from
-           interface in PORT_TABLE and packets from VXLAN interface and docker0 interfaces */
-        if ((itr == interface_list.end()) && (intf.rfind("VXLAN", 0) != 0) && (intf.rfind("docker0", 0) != 0)) {
+           interfaces in PORT_TABLE, VXLAN tunnel netdevs (EVPN from VXLAN_TUNNEL_MAP,
+           VNET "Vxlan<vni>"), and docker0. */
+        if ((itr == interface_list.end()) && !is_vxlan_interface(intf) &&
+            (intf.rfind("Vxlan", 0) != 0) &&
+            (intf.rfind("docker0", 0) != 0)) {
             continue;
         }
 
@@ -1653,6 +1668,7 @@ static void apply_config_event(const event_config &received_event,
                     (*vlans)[relay_msg->vlan].server_id_override_opt = relay_msg->server_id_override_opt;
                     (*vlans)[relay_msg->vlan].vrf_selection_opt = relay_msg->vrf_selection_opt;
                     (*vlans)[relay_msg->vlan].agent_relay_mode = relay_msg->agent_relay_mode;
+                    (*vlans)[relay_msg->vlan].max_hop_count = relay_msg->max_hop_count;
                 } else {
                     if (vlans->find(relay_msg->vlan) != vlans->end()) {
                         /* In case of vlan deletion, close all the sockets.*/
@@ -1860,6 +1876,18 @@ static void apply_config_event(const event_config &received_event,
                        phy_interface_alias_map.erase(port_msg->phy_interface);
                    }
                    delete port_msg;
+               }
+        } else if (received_event.type == DHCPv4_RELAY_VXLAN_TUNNEL_UPDATE) {
+               vxlan_tunnel_config *msg = static_cast<vxlan_tunnel_config *>(received_event.msg);
+               if (msg) {
+                   if (msg->is_add) {
+                       vxlan_netdev_set.insert(msg->netdev_name);
+                       SWSS_LOG_INFO("[DHCPV4_RELAY] Added VXLAN netdev %s to cache", msg->netdev_name.c_str());
+                   } else {
+                       vxlan_netdev_set.erase(msg->netdev_name);
+                       SWSS_LOG_INFO("[DHCPV4_RELAY] Removed VXLAN netdev %s from cache", msg->netdev_name.c_str());
+                   }
+                   delete msg;
                }
         }
     }

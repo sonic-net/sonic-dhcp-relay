@@ -19,6 +19,10 @@ class DHCPMgr {
     std::atomic<bool> stop_thread;
     std::thread config_listener_thread_;
 
+    /* CONFIG_DB key -> kernel netdev name. Populated on SET, consulted on
+     * DEL because SubscriberStateTable hands DEL events with no fields. */
+    std::unordered_map<std::string, std::string> vxlan_tunnel_map_netdev_cache_;
+
    public:
     DHCPMgr() : stop_thread(false) {}
     ~DHCPMgr();
@@ -41,4 +45,5 @@ class DHCPMgr {
     void process_vlan_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
     void process_port_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
     void process_mux_cable_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
+    void process_vxlan_tunnel_map_notification(std::deque<swss::KeyOpFieldsValuesTuple> &entries);
 };
