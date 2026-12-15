@@ -1,6 +1,9 @@
 name: Bazel AMD64 source
 
 on:
+  merge_group:
+    types: [checks_requested]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
@@ -63,3 +66,18 @@ jobs:
             ci-evidence/bazel-testlogs/tests/runtime/*/test.log
           if-no-files-found: error
           retention-days: 14
+
+  queue-validation:
+    name: Bazel queue validation
+    if: ${{ always() && github.event_name == 'merge_group' }}
+    needs: [source]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every Bazel job to succeed
+        env:
+          RESULT_SOURCE: ${{ needs.source.result }}
+        run: |
+          for result in "$RESULT_SOURCE"; do
+            test "$result" = success || exit 1
+          done
