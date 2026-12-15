@@ -8,7 +8,7 @@ module(
 )
 
 bazel_dep(name = "sonic-build-infra", version = "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de", repo_name = "sonic_build_infra")
-bazel_dep(name = "sonic-swss-common", version = "0.0.8-2a4ddd070edb719f2e969a880a5cfff711e64e72", repo_name = "sonic_swss_common")
+bazel_dep(name = "sonic-swss-common", version = "0.0.9-3caa533cb5c66366cf63949204dcdb0b1edfcf96", repo_name = "sonic_swss_common")
 bazel_dep(name = "rules_cc", version = "0.2.20")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_distroless", version = "0.9.4.sonic.26")
@@ -75,7 +75,7 @@ register_toolchains(
 )
 
 # Existing source module used by installed-runtime validation.
-bazel_dep(name = "libyang", version = "3.12.2.sonic.9")
+bazel_dep(name = "libyang", version = "3.12.2.sonic.10")
 
 # Direct runtime TAR references require a root-visible repository mapping.
 # Match Common's selected source owner; do not substitute distro libnl.
