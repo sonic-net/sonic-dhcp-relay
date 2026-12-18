@@ -722,6 +722,22 @@ bool encode_relay_option82(pcpp::DhcpLayer *dhcp_pkt, relay_config *config) {
     return true;
 }
 
+static bool has_relay_option82(const pcpp::DhcpLayer *dhcp_pkt) {
+    if (dhcp_pkt->getHeaderLen() <= sizeof(pcpp::dhcp_header)) {
+        return false;
+    }
+
+    /* PcapPlusPlus bounds-checks options but continues past END. */
+    for (auto option = dhcp_pkt->getFirstOptionData();
+         option.isNotNull() && option.getType() != pcpp::DHCPOPT_END;
+         option = dhcp_pkt->getNextOptionData(option)) {
+        if (option.getType() == pcpp::DHCPOPT_DHCP_AGENT_OPTIONS) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * @code                 void from_client(pcpp::DhcpLayer* dhcp_pkt, relay_config *config)
  *
@@ -740,6 +756,20 @@ void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
     if (!(dhcp_pkt->getDhcpHeader()->gatewayIpAddress)) {
         const bool is_bootp =
             dhcp_pkt->getDhcpHeader()->magicNumber != DHCP_MAGIC_NUMBER;
+
+        /* SONiC has no trusted-port setting, so a first-hop request that
+           already carries Option 82 is treated as arriving on an untrusted
+           circuit and dropped (RFC 3046 Section 2.1), whatever
+           agent_relay_mode is. This differs from ISC dhcrelay, which applies
+           its mode to such a request: agent_relay_mode describes requests
+           from a downstream relay, not trust of a client port, and the reply
+           path expects this relay's Option 82 to be the only one. */
+        if (!is_bootp && has_relay_option82(dhcp_pkt)) {
+            SWSS_LOG_NOTICE("[DHCPV4_RELAY] Dropping first-hop packet with pre-existing Option 82 on %s",
+                    config.vlan.c_str());
+            dhcp_cntr_table.increment_counter(config.vlan, "TX", DHCPv4_MESSAGE_TYPE_DROP);
+            return;
+        }
 
         /* Non-BOOTP packets can use the VLAN IP or the Loopback0 IP on
          * dual-ToR; BOOTP always uses the VLAN IP. */
@@ -775,6 +805,18 @@ void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
            replace - Delete existing option 82 and add our relay option.
            forward - Forward the packet unchanged (no Option 82 modification).
            discard - Discard the incoming packet (default).
+
+           The mode applies even when the packet has no Option 82. This
+           intentionally differs from ISC dhcrelay, which applies its mode only
+           when Option 82 is present and otherwise adds its own:
+           forward - add nothing. giaddr identifies the downstream relay that
+                     receives the reply, while our Option 82 would describe this
+                     relay, so the two would point to different devices; its
+                     Link Selection could also steer allocation to this VLAN's
+                     subnet. RFC 3046 Section 2.1.1 likewise forwards such a
+                     request without adding relay agent options.
+           discard - drop it. Discard accepts no downstream relay, with or
+                     without Option 82; configure forward to accept one.
          */
         if (config.agent_relay_mode == "append") {
             if (!encode_relay_option82(dhcp_pkt, &config) && vss_required) {
@@ -785,7 +827,11 @@ void from_client(pcpp::DhcpLayer *dhcp_pkt, relay_config &config) {
                 return;
             }
         } else if (config.agent_relay_mode == "replace") {
-            dhcp_pkt->removeOption(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS);
+            /* Remove every existing Option 82, as ISC dhcrelay does;
+               removeOption() removes only the first match. */
+            while (has_relay_option82(dhcp_pkt) &&
+                   dhcp_pkt->removeOption(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS)) {
+            }
             if (!encode_relay_option82(dhcp_pkt, &config) && vss_required) {
                 SWSS_LOG_ERROR("[DHCPV4_RELAY] Dropping packet on interface %s:"
                                " required VSS relay information was not added",
