@@ -5,6 +5,8 @@ on:
     types: [checks_requested]
     branches: [master]
   pull_request:
+  push:
+    branches: [master]
   workflow_dispatch:
 
 permissions:
