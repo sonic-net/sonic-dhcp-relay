@@ -1945,6 +1945,7 @@ TEST(DHCPRelayTest, to_client) {
     dhcpLayer.getDhcpHeader()->hops = 1;
     dhcpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr("192.168.1.1");
     dhcpLayer.getDhcpHeader()->opCode = 1;
+    dhcpLayer.getDhcpHeader()->magicNumber = DHCP_MAGIC_NUMBER;
 
     interface_list.push_back("Ethernet12");
     phy_interface_alias_map["Ethernet12"] = "eth12";
@@ -2001,6 +2002,11 @@ TEST(DHCPRelayTest, to_client_bootp_skips_vss_validation) {
     pcpp::DhcpLayer bootpLayer(pcpp::DHCP_OFFER, clientMac);
     bootpLayer.getDhcpHeader()->magicNumber = 0;
     bootpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr("192.168.1.1");
+    /* Without the DHCP magic cookie, these bytes are not Option 82. */
+    const uint8_t remote_id[] = {OPTION82_SUBOPT_REMOTE_ID, 1, 0xaa};
+    bootpLayer.addOption(pcpp::DhcpOptionBuilder(pcpp::DHCPOPT_DHCP_AGENT_OPTIONS,
+                                                 remote_id, sizeof(remote_id)));
+    const size_t bootp_len = bootpLayer.getHeaderLen();
 
     relay_config config = {};
     config.vlan = "Vlan10";
@@ -2020,6 +2026,7 @@ TEST(DHCPRelayTest, to_client_bootp_skips_vss_validation) {
         .WillOnce(Return(true));
 
     to_client(&bootpLayer, &vlans, "172.22.178.234");
+    EXPECT_EQ(bootpLayer.getHeaderLen(), bootp_len);
     FreeMockIfaddrs(mock_ifaddrs);
 }
 
@@ -2249,6 +2256,7 @@ TEST(DHCPRelayTest, from_client_relay_of_relay_append) {
     dhcpLayer.getDhcpHeader()->hops = 0;
     /* Non-zero giaddr signals relay-of-relay path */
     dhcpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr("192.168.1.1");
+    dhcpLayer.getDhcpHeader()->magicNumber = DHCP_MAGIC_NUMBER;
     encode_relay_option82(&dhcpLayer, &config);
 
     EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).WillOnce([]
@@ -2269,6 +2277,7 @@ TEST(DHCPRelayTest, from_client_relay_of_relay_replace) {
     pcpp::DhcpLayer dhcpLayer(pcpp::DHCP_DISCOVER, clientMac);
     dhcpLayer.getDhcpHeader()->hops = 0;
     dhcpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr("192.168.1.1");
+    dhcpLayer.getDhcpHeader()->magicNumber = DHCP_MAGIC_NUMBER;
     encode_relay_option82(&dhcpLayer, &config);
 
     EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).WillOnce([]
@@ -2370,6 +2379,27 @@ TEST(DHCPRelayTest, from_client_relay_of_relay_discard) {
 
     EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).Times(0);
     from_client(&dhcpLayer, config);
+}
+
+/* append and replace forward BOOTP without the DHCP magic cookie unchanged. */
+static void expect_relay_of_relay_bootp_unchanged(const std::string &agent_relay_mode) {
+    relay_config config = make_relay_of_relay_config(agent_relay_mode);
+    pcpp::DhcpLayer bootpLayer(pcpp::DHCP_DISCOVER, pcpp::MacAddress("00:0e:86:11:c0:75"));
+    bootpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr("192.168.1.1");
+    bootpLayer.getDhcpHeader()->magicNumber = 0;
+    const size_t bootp_len = bootpLayer.getHeaderLen();
+
+    EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).WillOnce(Return(true));
+    from_client(&bootpLayer, config);
+    EXPECT_EQ(bootpLayer.getHeaderLen(), bootp_len);
+}
+
+TEST(DHCPRelayTest, from_client_relay_of_relay_append_forwards_bootp_unchanged) {
+    expect_relay_of_relay_bootp_unchanged("append");
+}
+
+TEST(DHCPRelayTest, from_client_relay_of_relay_replace_forwards_bootp_unchanged) {
+    expect_relay_of_relay_bootp_unchanged("replace");
 }
 
 TEST(DHCPRelayTest, bootp_pad_extends_short_packet) {
