@@ -1315,6 +1315,22 @@ uint16_t ipv4_checksum_cal(const uint8_t* ipv4_header, size_t header_len) {
     return ((uint16_t)~sum);
 }
 
+/* A relayed request (nonzero giaddr) claiming one of this relay's own addresses
+   cannot come from a real downstream relay: drop it, as ISC dhcrelay does
+   (RFC 3046 Section 2.1.1). Like ISC, only the relay's own interfaces count:
+   every served VLAN address and source-interface address. */
+static bool is_relay_address(uint32_t address,
+                             const std::unordered_map<std::string, relay_config> &vlans) {
+    for (const auto &entry : vlans) {
+        const relay_config &config = entry.second;
+        if (config.link_address.sin_addr.s_addr == address ||
+            config.src_intf_sel_addr.sin_addr.s_addr == address) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void process_client_packet(pcpp::DhcpLayer *dhcp_pkt, const std::string &intf,
                            const std::string &vlan, int vlan_id,
                            std::unordered_map<std::string, relay_config> *vlans) {
@@ -1333,6 +1349,18 @@ void process_client_packet(pcpp::DhcpLayer *dhcp_pkt, const std::string &intf,
     config_itr->second.phy_interface = intf;
     dhcp_cntr_table.increment_counter(config_itr->second.vlan, "RX",
                                       static_cast<int>(dhcp_pkt->getMessageType()));
+
+    const uint32_t giaddr = dhcp_pkt->getDhcpHeader()->gatewayIpAddress;
+    if (giaddr != 0 && is_relay_address(giaddr, *vlans)) {
+        char giaddr_str[INET_ADDRSTRLEN] = {};
+        const struct in_addr giaddr_addr = {giaddr};
+        inet_ntop(AF_INET, &giaddr_addr, giaddr_str, sizeof(giaddr_str));
+        SWSS_LOG_NOTICE("[DHCPV4_RELAY] Dropping relayed packet with this relay's own giaddr %s on %s",
+                        giaddr_str, config_itr->second.vlan.c_str());
+        dhcp_cntr_table.increment_counter(config_itr->second.vlan, "TX", DHCPv4_MESSAGE_TYPE_DROP);
+        return;
+    }
+
     from_client(dhcp_pkt, config_itr->second);
 }
 

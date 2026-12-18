@@ -2240,6 +2240,52 @@ static relay_config make_relay_of_relay_config(const std::string &agent_relay_mo
     return config;
 }
 
+/* Served VLANs: Vlan10 (receiving VLAN) and Vlan20, which also sets a Loopback0 source interface. */
+static std::unordered_map<std::string, relay_config> make_relay_vlans(const std::string &agent_relay_mode) {
+    relay_config vlan10 = make_relay_of_relay_config(agent_relay_mode);
+    relay_config vlan20 = vlan10;
+    vlan20.vlan = "Vlan20";
+    vlan20.link_address.sin_addr.s_addr = inet_addr("192.168.30.1");
+    vlan20.source_interface = "Loopback0";
+    vlan20.src_intf_sel_addr.sin_addr.s_addr = inet_addr("10.1.0.32");
+    return {{"Vlan10", vlan10}, {"Vlan20", vlan20}};
+}
+
+/* A relayed request whose giaddr is one of this relay's own addresses is dropped, whatever the mode. */
+TEST(DHCPRelayTest, process_client_packet_drops_relayed_request_with_own_giaddr) {
+    auto vlans = make_relay_vlans("forward");
+
+    for (const char *own_address : {"192.168.10.10", "192.168.30.1", "10.1.0.32"}) {
+        SCOPED_TRACE(own_address);
+        pcpp::DhcpLayer dhcpLayer(pcpp::DHCP_DISCOVER, pcpp::MacAddress("00:0e:86:11:c0:75"));
+        dhcpLayer.getDhcpHeader()->hops = 1;
+        dhcpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr(own_address);
+
+        EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).Times(0);
+        process_client_packet(&dhcpLayer, "Ethernet12", "Vlan10", 10, &vlans);
+
+        EXPECT_EQ(dhcpLayer.getDhcpHeader()->hops, 1);
+        EXPECT_EQ(dhcpLayer.getDhcpHeader()->gatewayIpAddress, inet_addr(own_address));
+    }
+}
+
+/* A relayed request from a real downstream relay is still handled by agent_relay_mode. */
+TEST(DHCPRelayTest, process_client_packet_forwards_relayed_request_with_downstream_giaddr) {
+    auto vlans = make_relay_vlans("forward");
+    pcpp::DhcpLayer dhcpLayer(pcpp::DHCP_DISCOVER, pcpp::MacAddress("00:0e:86:11:c0:75"));
+    dhcpLayer.getDhcpHeader()->hops = 1;
+    dhcpLayer.getDhcpHeader()->gatewayIpAddress = inet_addr("192.168.1.1");
+
+    EXPECT_GLOBAL_CALL(send_udp, send_udp(_, _, _, _, _, _, _)).WillOnce([]
+            (int, uint8_t *hdr, struct sockaddr_in, uint32_t, in_addr, bool, bool) {
+        auto *dhcp_hdr = reinterpret_cast<pcpp::dhcp_header *>(hdr);
+        EXPECT_EQ(dhcp_hdr->hops, 2);
+        EXPECT_EQ(dhcp_hdr->gatewayIpAddress, inet_addr("192.168.1.1"));
+        return true;
+    });
+    process_client_packet(&dhcpLayer, "Ethernet12", "Vlan10", 10, &vlans);
+}
+
 /* agent_relay_mode=append: packet already has Option 82; we should append ours and forward. */
 TEST(DHCPRelayTest, from_client_relay_of_relay_append) {
     relay_config config = make_relay_of_relay_config("append");
