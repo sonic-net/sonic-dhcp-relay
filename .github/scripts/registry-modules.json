@@ -1,0 +1,17 @@
+{
+  "sonic-dhcp-relay": {
+    "repository": "sonic-net/sonic-dhcp-relay",
+    "branch": "master",
+    "workflow": ".github/workflows/bazel.yml",
+    "adapter": "reviewed",
+    "architectures": [
+      "amd64"
+    ],
+    "legacy_repository": "securely1g/sonic-dhcp-relay",
+    "mode": "overlay",
+    "patches": [],
+    "overlay": [
+      "MODULE.bazel"
+    ]
+  }
+}
