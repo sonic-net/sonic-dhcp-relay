@@ -260,7 +260,7 @@ int prepare_vrf_sockets(relay_config &config);
 /**
  * @code                        prepare_relay_interface_config(relay_config &interface_config);
  *
- * @brief                       prepare for specified relay interface config: server and link address
+ * @brief                       fill the VLAN's link address from its primary IPv4 address
  *
  * @param interface_config      pointer to relay config to be prepared
  *
